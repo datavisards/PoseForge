@@ -1,0 +1,208 @@
+@import url('https://fonts.googleapis.com/css2?family=Audiowide&display=swap');
+
+* {
+  margin: 0;
+  padding: 0;
+  box-sizing: border-box;
+  font-family: 'Arial', sans-serif;
+}
+
+body {
+  background: #000;
+}
+
+.page {
+  width: 100vw;
+  height: 100vh;
+  background: #1f6b5c;
+  background: #000;
+  position: relative;
+  overflow: hidden;
+}
+
+/* Diagonal panels */
+.shape {
+  position: absolute;
+  background: #a9ff8f;
+  transform: skewX(-25deg);
+  box-shadow: 
+    0 0 20px rgba(183, 255, 154, 0.6),
+    0 0 60px rgba(183, 255, 154, 0.4),
+    0 0 120px rgba(183, 255, 154, 0.2);
+}
+
+
+.shape-top-left {
+  width: 500px;
+  height: 350px;
+  top: -100px;
+  left: -150px;
+}
+
+.shape-bottom-right {
+  width: 500px;
+  height: 350px;
+  bottom: -120px;
+  right: -150px;
+}
+
+/* Top Logo */
+.logo-title {
+  position: absolute;
+  top: 60px;
+  left: 50%;
+  transform: translateX(-50%);
+  text-align: center;
+}
+
+.small-title {
+  display: block;
+  font-size: 18px;
+  font-weight: 600;
+}
+
+.small-sub {
+  font-size: 14px;
+  letter-spacing: 2px;
+}
+
+/* Top Right Text */
+.top-description {
+  position: absolute;
+  top: 60px;
+  right: 80px;
+  width: 350px;
+  font-size: 13px;
+  line-height: 1.6;
+  color: #eaffdf;
+}
+
+/* Center Logo */
+.center-logo {
+  position: absolute;
+  top: 47.5%;
+  left: 50%;
+  transform: translate(-50%, -50%) skewX(-12deg);
+  font-size: 140px;
+  font-weight: 800;
+  letter-spacing: 4px;
+  font-family: 'Audiowide', sans-serif;
+  color: #b7ff9a;
+
+  text-shadow:
+    0 0 10px rgba(183,255,154,0.6),
+    0 0 30px rgba(183,255,154,0.5),
+    0 0 60px rgba(183,255,154,0.4),
+    0 0 120px rgba(183,255,154,0.3);
+
+  animation: logoGlow 2.5s ease-in-out infinite alternate;
+}
+
+
+/* Bottom Left */
+.bottom-left {
+  position: absolute;
+  bottom: 80px;
+  left: 80px;
+  width: 350px;
+  font-size: 13px;
+  line-height: 1.6;
+  color: #eaffdf;
+}
+
+/* Tagline */
+.tagline {
+  position: absolute;
+  bottom: 80px;
+  left: 50%;
+  transform: translateX(-50%);
+  text-align: center;
+  font-size: 18px;
+  letter-spacing: 2px;
+  color: #b7ff9a;
+}
+
+/* Upload Button */
+.upload-container {
+  position: absolute;
+  top: 65%;
+  left: 50%;
+  transform: translateX(-50%);
+  text-align: center;
+}
+
+.upload-btn {
+  background: transparent;
+  border: 2px solid #b7ff9a;
+  color: #b7ff9a;
+  padding: 14px 32px;
+  font-size: 16px;
+  letter-spacing: 2px;
+  cursor: pointer;
+  border-radius: 40px;
+  transition: all 0.3s ease;
+}
+
+.upload-btn:hover {
+  background: #b7ff9a;
+  color: #1f6b5c;
+  transform: scale(1.05);
+}
+
+/* Metric row scrollbar styling */
+.metric-scroll-row::-webkit-scrollbar {
+  height: 8px;
+}
+
+.metric-scroll-row::-webkit-scrollbar-track {
+  background: #1a1a1a;
+  border-radius: 4px;
+}
+
+.metric-scroll-row::-webkit-scrollbar-thumb {
+  background: #1aff8c44;
+  border-radius: 4px;
+}
+
+.metric-scroll-row::-webkit-scrollbar-thumb:hover {
+  background: #1aff8c66;
+}
+
+/* Custom scrollbar for Analysis page */
+.analysis-scroll::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+.analysis-scroll::-webkit-scrollbar-track {
+  background: #0a0a0a;
+  border-radius: 4px;
+}
+
+.analysis-scroll::-webkit-scrollbar-thumb {
+  background: #333;
+  border-radius: 4px;
+}
+
+.analysis-scroll::-webkit-scrollbar-thumb:hover {
+  background: #444;
+}
+
+/* Chat Assistant Animations */
+@keyframes spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes pulse {
+  0%, 100% {
+    box-shadow: 0 0 0 0 rgba(255, 92, 92, 0.7);
+  }
+  50% {
+    box-shadow: 0 0 0 10px rgba(255, 92, 92, 0);
+  }
+}
