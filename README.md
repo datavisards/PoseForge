@@ -1,6 +1,6 @@
-# Cricomentary
+# PoseForge
 
-Cricomentary is a cricket kinematics analysis workbench with:
+PoseForge is a kinematics analysis workbench with:
 
 - a React + Three.js frontend for frame review, 3D skeleton/mesh visualization, and metric feedback
 - a FastAPI-based processing backend (SAM-3D workflow) for video upload, person tracking, frame extraction, and model/joint serving
