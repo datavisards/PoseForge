@@ -12,6 +12,8 @@ The frontend expects a backend API that exposes people, frames, meshes, and join
 - Frontend setup and architecture: [frontend/README.md](frontend/README.md)
 - Backend setup and API details: [backend/README.md](backend/README.md)
 
+![alt text](arch.png)
+
 ## Quick start
 
 ### 1) Frontend
