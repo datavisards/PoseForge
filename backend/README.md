@@ -43,7 +43,9 @@ outputs/
     │   └── joints.json
     └── person_001/
         └── ...
-```
+````
+
+---
 
 ## Running approach
 
@@ -54,13 +56,20 @@ outputs/
 3. Start FastAPI (`uvicorn`) and expose via ngrok.
 4. Copy ngrok URL into frontend `.env` as `REACT_APP_NGROK_CHANNEL`.
 
+---
+
 ## Hugging Face token setup
 
-The SAM-3D checkpoint download requires Hugging Face authentication.
+The SAM-3D checkpoint download requires authentication via Hugging Face.
+
+### 🔗 Get your token
+
+* Create an account: [https://huggingface.co/join](https://huggingface.co/join)
+* Generate token: [https://huggingface.co/settings/tokens](https://huggingface.co/settings/tokens)
 
 ### What token is needed
 
-- A Hugging Face user access token (`HF_TOKEN`), typically with read access for model downloads.
+* A Hugging Face user access token (`HF_TOKEN`), typically with read access for model downloads.
 
 ### Recommended setup (environment variable)
 
@@ -70,7 +79,7 @@ Set the token in your shell before running scripts:
 export HF_TOKEN=hf_xxx_your_token_here
 ```
 
-Then use it in Python instead of interactive prompts:
+Then use it in Python:
 
 ```python
 import os
@@ -81,25 +90,36 @@ login(token=os.getenv("HF_TOKEN"))
 
 ### Alternative setup
 
-- Local machine: run `huggingface-cli login`
-- Colab: store the token in Colab Secrets, then load it into `HF_TOKEN`
+* Local machine:
 
-Do not hardcode the token in scripts or commit it to git.
+  ```bash
+  huggingface-cli login
+  ```
+* Colab: store token in Secrets and load into `HF_TOKEN`
+
+⚠️ Do not hardcode the token in scripts or commit it to git.
+
+---
 
 ## ngrok setup
 
-Use ngrok when your backend is running in Colab or another remote machine and your frontend needs a public URL.
+Use ngrok when your backend is running remotely (e.g., Colab) and needs a public URL.
+
+### 🔗 Get your ngrok auth token
+
+* Signup/Login: [https://dashboard.ngrok.com/signup](https://dashboard.ngrok.com/signup)
+* Get token: [https://dashboard.ngrok.com/get-started/your-authtoken](https://dashboard.ngrok.com/get-started/your-authtoken)
+
+---
 
 ### 1) Configure ngrok auth token
-
-Create an ngrok token in your ngrok dashboard, then set it:
 
 ```python
 from pyngrok import ngrok
 ngrok.set_auth_token("YOUR_NGROK_AUTH_TOKEN")
 ```
 
-You can also set it as an environment variable and read it in code:
+Or via environment variable:
 
 ```bash
 export NGROK_AUTHTOKEN=your_ngrok_auth_token
@@ -111,6 +131,8 @@ from pyngrok import ngrok
 ngrok.set_auth_token(os.getenv("NGROK_AUTHTOKEN"))
 ```
 
+---
+
 ### 2) Open a tunnel
 
 ```python
@@ -118,9 +140,9 @@ public_url = ngrok.connect(7680, bind_tls=True)
 print(public_url.public_url)
 ```
 
-### 3) Connect frontend to tunnel
+---
 
-Set either of these in the frontend root `.env`:
+### 3) Connect frontend to tunnel
 
 ```env
 REACT_APP_NGROK_CHANNEL=https://your-subdomain.ngrok-free.app
@@ -130,28 +152,34 @@ REACT_APP_API_BASE=https://your-subdomain.ngrok-free.app
 
 Restart frontend dev server after updating `.env`.
 
-### Option B: Localized Python service (recommended cleanup)
+---
 
-Refactor the template sections in `sam3d_fastapi.ipynb` into real files:
+## Option B: Localized Python service (recommended cleanup)
 
-- `sam3d_pipeline.py`
-- `fastapi_server.py`
+Refactor notebook code into:
 
-Then run:
+* `sam3d_pipeline.py`
+* `fastapi_server.py`
+
+Run:
 
 ```bash
 uvicorn fastapi_server:app --host 0.0.0.0 --port 7680
 ```
 
-And set frontend:
+Set frontend:
 
 ```env
 REACT_APP_API_BASE=http://localhost:7680
 ```
 
+---
+
 ## Security notes
 
-- Never commit real ngrok tokens or Hugging Face tokens.
-- Prefer environment variables or notebook secrets for all credentials.
-- Rotate tokens immediately if they were exposed in logs, notebooks, or commits.
-- Restrict CORS origins in production.
+* Never commit real ngrok or Hugging Face tokens.
+* Prefer environment variables or notebook secrets.
+* Rotate tokens if exposed.
+* Restrict CORS origins in production.
+
+```
