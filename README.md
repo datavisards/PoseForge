@@ -1,6 +1,10 @@
 # PoseForge
 
-PoseForge is a kinematics analysis workbench with:
+PoseForge is an interactive workbench for analyzing and correcting human movement in sports using AI-assisted pose estimation and visual analytics. It enables coaches, analysts, and players to upload a single monocular video, reconstruct a temporally consistent 3D skeletal representation, and explore biomechanical metrics that quantify technique over time. Users can inspect motion through synchronized video and 3D views, identify performance deviations using graded metric feedback, and iteratively simulate corrections via direct manipulation or natural language instructions. By combining analysis, feedback, and editable simulation within a single interface, PoseForge supports a shift from subjective observation to quantitative, actionable coaching, while remaining accessible to grassroots and low-resource training environments.
+
+![alt text](arch.png)
+
+It consists of:
 
 - a React + Three.js frontend for frame review, 3D skeleton/mesh visualization, and metric feedback
 - a FastAPI-based processing backend (SAM-3D workflow) for video upload, person tracking, frame extraction, and model/joint serving
@@ -12,7 +16,6 @@ The frontend expects a backend API that exposes people, frames, meshes, and join
 - Frontend setup and architecture: [frontend/README.md](frontend/README.md)
 - Backend setup and API details: [backend/README.md](backend/README.md)
 
-![alt text](arch.png)
 
 ## Quick start
 
