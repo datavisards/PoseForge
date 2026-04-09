@@ -40,6 +40,10 @@ Create `.env` in the repository root:
 
 ```env
 # Required: backend base URL
+#1. Running on local server
+REACT_APP_API_BASE=http://localhost:7680
+#or
+#2. Running on Colab/Jupyter Notebook
 # REACT_APP_NGROK_CHANNEL=https://your-ngrok-url.ngrok-free.app
 # REACT_APP_GROQ_API_KEY=your_groq_api_key
 ```
