@@ -1,0 +1,14 @@
+{
+  "label": "Kumar Sangakkara",
+  "personId": "person_000",
+  "shot": "Cover Drive",
+  "handedness": "Left",
+  "view": "Side",
+  "heightCm": 178,
+  "weightKg": 65,
+  "frameCount": 69,
+  "firstFrame": "frame_0000",
+  "lastFrame": "frame_0068",
+  "dir": "kumar_sangakkara",
+  "id": "kumar_sangakkara"
+}

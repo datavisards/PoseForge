@@ -1,0 +1,14 @@
+{
+  "label": "Virat Kohli",
+  "personId": "person_000",
+  "shot": "Cover Drive",
+  "handedness": "Right",
+  "view": "Side",
+  "heightCm": 175,
+  "weightKg": 69,
+  "frameCount": 21,
+  "firstFrame": "frame_0000",
+  "lastFrame": "frame_0020",
+  "dir": "virat_kohli",
+  "id": "virat_kohli"
+}

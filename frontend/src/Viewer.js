@@ -19,6 +19,8 @@ export default function Viewer() {
   const rotationRef = useRef({ x: 0, y: 0, z: 0 });
   const isDraggingRef = useRef(false);
   const previousMouseRef = useRef({ x: 0, y: 0 });
+  const overlayCanvasRef = useRef(null);
+  const overlayContextRef = useRef(null);
 
   const [people, setPeople] = useState([]);
   const [selectedPerson, setSelectedPerson] = useState(null);
@@ -31,6 +33,7 @@ export default function Viewer() {
   const [selectedView, setSelectedView] = useState("");
   const [heightCm, setHeightCm] = useState("");
   const [weightKg, setWeightKg] = useState("");
+  const [showProjectionOverlay, setShowProjectionOverlay] = useState(false);
 
   // const [showSkeleton, setShowSkeleton] = useState(true);
 
@@ -122,6 +125,12 @@ export default function Viewer() {
         cameraRef.current.aspect = width / height;
         cameraRef.current.updateProjectionMatrix();
         rendererRef.current.setSize(width, height);
+
+        // Resize overlay canvas
+        if (overlayCanvasRef.current) {
+          overlayCanvasRef.current.width = width;
+          overlayCanvasRef.current.height = height;
+        }
       }
     };
 
@@ -175,6 +184,240 @@ export default function Viewer() {
     }
   }, [currentFrame, frames, isLoadingFrames]); // removed showSkeleton dependency
 
+  // ===== 3D to 2D PROJECTION SYSTEM =====
+  
+  /**
+   * Project 3D point to 2D screen coordinates using camera intrinsics
+   * @param {Array} point3d - [X, Y, Z] world coordinates
+   * @param {THREE.Camera} camera - Three.js camera
+   * @param {number} canvasWidth - Overlay canvas width
+   * @param {number} canvasHeight - Overlay canvas height
+   * @param {Array} K - Camera intrinsic matrix [[fx, 0, cx], [0, fy, cy], [0, 0, 1]]
+   * @returns {Object} {u, v, inFrame} - 2D coordinates and visibility flag
+   */
+  const projectPoint = (point3d, camera, canvasWidth, canvasHeight, K) => {
+    const [X, Y, Z] = point3d;
+
+    // If point is behind camera, it's not visible
+    if (Z <= 0) {
+      return { u: 0, v: 0, inFrame: false };
+    }
+
+    // Project using camera intrinsics matrix K
+    const u = K[0][0] * X / Z + K[0][2];
+    const v = K[1][1] * Y / Z + K[1][2];
+
+    // Check if projected point is within canvas bounds
+    const inFrame = u >= 0 && u < canvasWidth && v >= 0 && v < canvasHeight;
+
+    return { 
+      u: Math.round(u), 
+      v: Math.round(v), 
+      inFrame,
+      depth: Z
+    };
+  };
+
+  /**
+   * Get default camera intrinsics for the current view
+   * @returns {Array} 3x3 intrinsic matrix K
+   */
+  const getDefaultIntrinsics = (canvasWidth, canvasHeight) => {
+    // Default camera parameters (can be customized)
+    const fx = canvasWidth * 0.8;  // focal length x
+    const fy = canvasHeight * 0.8; // focal length y
+    const cx = canvasWidth / 2;    // principal point x
+    const cy = canvasHeight / 2;   // principal point y
+
+    return [
+      [fx, 0, cx],
+      [0, fy, cy],
+      [0, 0, 1]
+    ];
+  };
+
+  /**
+   * Draw a point on the overlay canvas
+   * @param {number} u - 2D x coordinate
+   * @param {number} v - 2D y coordinate
+   * @param {string} color - CSS color
+   * @param {number} radius - Point radius in pixels
+   * @param {string} label - Optional label text
+   */
+  const drawProjectedPoint = (u, v, color = "#00ff00", radius = 5, label = "") => {
+    if (!overlayContextRef.current) return;
+
+    const ctx = overlayContextRef.current;
+
+    // Draw filled circle
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.arc(u, v, radius, 0, 2 * Math.PI);
+    ctx.fill();
+
+    // Draw circle outline
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.arc(u, v, radius, 0, 2 * Math.PI);
+    ctx.stroke();
+
+    // Draw label if provided
+    if (label) {
+      ctx.fillStyle = color;
+      ctx.font = "12px Arial";
+      ctx.fillText(label, u + radius + 5, v - radius - 5);
+    }
+  };
+
+  /**
+   * Draw a line between two projected points
+   * @param {number} x1 - First point x coordinate
+   * @param {number} y1 - First point y coordinate
+   * @param {number} x2 - Second point x coordinate
+   * @param {number} y2 - Second point y coordinate
+   * @param {string} color - CSS color
+   * @param {number} lineWidth - Line width in pixels
+   */
+  const drawLine = (x1, y1, x2, y2, color = "#00ff00", lineWidth = 2) => {
+    if (!overlayContextRef.current) return;
+
+    const ctx = overlayContextRef.current;
+    ctx.strokeStyle = color;
+    ctx.lineWidth = lineWidth;
+    ctx.beginPath();
+    ctx.moveTo(x1, y1);
+    ctx.lineTo(x2, y2);
+    ctx.stroke();
+  };
+
+  /**
+   * Clear the overlay canvas
+   */
+  const clearOverlay = () => {
+    if (overlayContextRef.current && overlayCanvasRef.current) {
+      overlayContextRef.current.clearRect(
+        0, 
+        0, 
+        overlayCanvasRef.current.width, 
+        overlayCanvasRef.current.height
+      );
+    }
+  };
+
+  /**
+   * Project 3D skeleton joints to 2D and draw them
+   * @param {Array} joints - Array of [X, Y, Z] joint positions
+   * @param {Array} bones - Array of [parentIdx, childIdx] bone connections
+   * @param {Array} K - Camera intrinsic matrix
+   */
+  const drawSkeletonProjection = (joints, bones = [], K = null) => {
+    if (!overlayCanvasRef.current || !joints || joints.length === 0) return;
+
+    const canvas = overlayCanvasRef.current;
+    K = K || getDefaultIntrinsics(canvas.width, canvas.height);
+
+    // Project all joints
+    const projectedJoints = joints.map((joint, idx) => ({
+      ...projectPoint(joint, cameraRef.current, canvas.width, canvas.height, K),
+      idx
+    }));
+
+    // Draw bones first (so they appear behind joints)
+    if (bones.length > 0) {
+      bones.forEach(([parentIdx, childIdx]) => {
+        const parent = projectedJoints[parentIdx];
+        const child = projectedJoints[childIdx];
+
+        if (parent && child && parent.inFrame && child.inFrame) {
+          drawLine(parent.u, parent.v, child.u, child.v, "#00aa00", 2);
+        }
+      });
+    }
+
+    // Draw joints
+    projectedJoints.forEach((joint) => {
+      if (joint.inFrame) {
+        drawProjectedPoint(joint.u, joint.v, "#00ff00", 4);
+      }
+    });
+  };
+
+  /**
+   * Project a single 3D point to 2D and draw it
+   * @param {Array} point - [X, Y, Z] coordinates
+   * @param {string} color - CSS color
+   * @param {number} radius - Point radius
+   * @param {string} label - Optional label
+   * @param {Array} K - Camera intrinsic matrix
+   */
+  const drawPointProjection = (point, color = "#00ff00", radius = 5, label = "", K = null) => {
+    if (!overlayCanvasRef.current) return;
+
+    const canvas = overlayCanvasRef.current;
+    K = K || getDefaultIntrinsics(canvas.width, canvas.height);
+
+    const proj = projectPoint(point, cameraRef.current, canvas.width, canvas.height, K);
+
+    if (proj.inFrame) {
+      drawProjectedPoint(proj.u, proj.v, color, radius, label);
+    }
+  };
+
+  /**
+   * Example: Project a 3D bounding box to 2D
+   * Demonstrates how to use the projection functions
+   */
+  const drawBoundingBoxProjection = (minCorner, maxCorner, K = null) => {
+    if (!overlayCanvasRef.current) return;
+
+    const canvas = overlayCanvasRef.current;
+    K = K || getDefaultIntrinsics(canvas.width, canvas.height);
+
+    // Define 8 corners of the bounding box
+    const corners = [
+      [minCorner[0], minCorner[1], minCorner[2]], // 0: min min min
+      [maxCorner[0], minCorner[1], minCorner[2]], // 1: max min min
+      [maxCorner[0], maxCorner[1], minCorner[2]], // 2: max max min
+      [minCorner[0], maxCorner[1], minCorner[2]], // 3: min max min
+      [minCorner[0], minCorner[1], maxCorner[2]], // 4: min min max
+      [maxCorner[0], minCorner[1], maxCorner[2]], // 5: max min max
+      [maxCorner[0], maxCorner[1], maxCorner[2]], // 6: max max max
+      [minCorner[0], maxCorner[1], maxCorner[2]], // 7: min max max
+    ];
+
+    // Define edges of the box (as index pairs)
+    const edges = [
+      // Bottom face
+      [0, 1], [1, 2], [2, 3], [3, 0],
+      // Top face
+      [4, 5], [5, 6], [6, 7], [7, 4],
+      // Vertical edges
+      [0, 4], [1, 5], [2, 6], [3, 7],
+    ];
+
+    // Project all corners
+    const projectedCorners = corners.map((corner) =>
+      projectPoint(corner, cameraRef.current, canvas.width, canvas.height, K)
+    );
+
+    // Draw edges
+    edges.forEach(([i, j]) => {
+      const p1 = projectedCorners[i];
+      const p2 = projectedCorners[j];
+      if (p1.inFrame && p2.inFrame) {
+        drawLine(p1.u, p1.v, p2.u, p2.v, "#ffaa00", 2);
+      }
+    });
+
+    // Draw corners as points
+    projectedCorners.forEach((corner) => {
+      if (corner.inFrame) {
+        drawProjectedPoint(corner.u, corner.v, "#ffaa00", 3);
+      }
+    });
+  };
+
   const initThree = () => {
     const scene = new THREE.Scene();
     scene.background = new THREE.Color(0x1a1a1a);
@@ -215,6 +458,23 @@ export default function Viewer() {
     cameraRef.current = camera;
     rendererRef.current = renderer;
     loaderRef.current = new GLTFLoader();
+
+    // Initialize overlay canvas for 2D projections
+    if (!overlayCanvasRef.current && mountRef.current) {
+      const overlayCanvas = document.createElement("canvas");
+      overlayCanvas.width = width;
+      overlayCanvas.height = height;
+      overlayCanvas.style.position = "absolute";
+      overlayCanvas.style.top = "0";
+      overlayCanvas.style.left = "0";
+      overlayCanvas.style.cursor = "inherit";
+      overlayCanvasRef.current = overlayCanvas;
+      overlayContextRef.current = overlayCanvas.getContext("2d");
+      
+      // Mount overlay canvas to the same container
+      mountRef.current.appendChild(overlayCanvas);
+      console.log("✅ Overlay canvas initialized");
+    }
 
     console.log("✅ Three.js scene initialized");
     animate();
@@ -592,9 +852,21 @@ export default function Viewer() {
       
       frameObject(modelClone, cameraRef.current);
       
+      // Clear and update overlay
+      clearOverlay();
+      if (showProjectionOverlay) {
+        // EXAMPLE: Draw a projection of the model's bounding box
+        // This demonstrates how to use the projection system
+        const box = new THREE.Box3().setFromObject(modelClone);
+        const minCorner = box.min.toArray();
+        const maxCorner = box.max.toArray();
+        drawBoundingBoxProjection(minCorner, maxCorner);
+      }
+      
       console.log(`🎯 Displaying frame ${frameIndex + 1} with rotation:`, rotationRef.current);
     } else {
       console.warn(`⚠️ Frame ${frameIndex} not found in cache`);
+      clearOverlay();
     }
   };
 
@@ -732,6 +1004,29 @@ export default function Viewer() {
     }}
   />
 </div>
+
+            <label style={{
+              display: "flex",
+              alignItems: "center",
+              cursor: "pointer",
+              gap: "10px",
+              padding: "12px",
+              background: "#2a2a2a",
+              borderRadius: "6px",
+              border: "1px solid #444"
+            }}>
+              <input
+                type="checkbox"
+                checked={showProjectionOverlay}
+                onChange={(e) => setShowProjectionOverlay(e.target.checked)}
+                style={{
+                  width: "18px",
+                  height: "18px",
+                  cursor: "pointer"
+                }}
+              />
+              <span style={{ fontSize: "14px" }}>Show 3D Projection Overlay</span>
+            </label>
 
             <select
               value={selectedHandedness}

@@ -2,48 +2,100 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { useLocation } from "react-router-dom";
 import * as THREE from "three";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader";
-import { Eye, EyeOff, RotateCw, Repeat2, Trash2, Plus, MessageCircle, Send, Mic, MicOff, X, Loader2, Undo2, Redo2, Pencil } from "lucide-react";
-import { ChatGroq } from "@langchain/groq";
-import { HumanMessage, AIMessage, SystemMessage } from "@langchain/core/messages";
+import { Eye, EyeOff, RotateCw, Trash2, Plus, MessageCircle, Send, Mic, MicOff, X, Loader2, Undo2, Redo2, Pencil } from "lucide-react";
+import { initPoseDetector, detectPose, createPoseCache, OVERLAY_BONE_PAIRS } from "./poseDetector";
+import { readClientEnv } from "./utils/env";
+import {
+  loadExampleCatalog,
+  loadExampleTimeline,
+  seedExampleAssetCache,
+  clearExampleAssetCache,
+  exampleThumbnailUrl,
+  exampleMeshUrl,
+  exampleFrameImageUrl
+} from "./examples/exampleClips";
+import {
+  extractFrameJoints,
+  centerJointsOnPelvis,
+  applyBoneConstraints,
+  clampScalar,
+  lerp3,
+  dist3,
+  solveIKChain,
+  enforceHingeConstraint
+} from "./analysis/skeletonMath";
+import {
+  KEYPOINT_HIGHLIGHT_COLOR,
+  ANNOTATION_PRIMARY_COLOR,
+  ANNOTATION_SECONDARY_COLOR,
+  ANNOTATION_BONE_COLOR,
+  createKeypoint,
+  createConicalBone,
+  createAxisGizmo
+} from "./three/skeletonObjects";
+import { getContiguousFrameGroups, computeBoundaryEaseWeights, computeTemporalGaussianWeights } from "./analysis/frameWeights";
+import {
+  METRIC_CLASSIFICATION_RANGES,
+  toIntervals,
+  toNumericInterval,
+  gradeBaseColor,
+  gradeBgColor,
+  darkenHexColor
+} from "./analysis/metricGrading";
+import {
+  METRIC_LABELS,
+  METRIC_DESCRIPTIONS,
+  METRIC_RANGES,
+  GRADE_PRIORITY,
+  GRADE_RANK,
+  IMPORTANT_PHASE_METRICS,
+  METRIC_UNITS,
+  METRIC_REGION_MAP,
+  LOWER_BODY_CONFIG,
+  UPPER_BODY_CONFIG,
+  SKELETON_DISPLAY_POINTS,
+  SKELETON_DISPLAY_BONES,
+  COMMON_POINTS,
+  UPPER_BODY_POINTS,
+  LOWER_BODY_POINTS
+} from "./analysis/metricCatalog";
+import {
+  getDefaultCustomMetricRanges,
+  getCustomMetricDomain,
+  getDefaultCustomMetricData,
+  inferGradeOrderFromRanges,
+  rangesToBoundarySliders,
+  boundarySlidersToRanges,
+  validateCustomMetricRanges as validateCustomRangesForType,
+  computeCustomMetricValue,
+  classifyCustomMetric
+} from "./analysis/customMetrics";
+import {
+  cloneFrameSequence,
+  normalizeModifiedFrames,
+  readSavedSequences,
+  writeSavedSequences,
+  formatSequenceTimestamp
+} from "./analysis/savedSequences";
+import {
+  createUpperBodyFilters,
+  computeLowerBodyMetrics as computeLowerBodyMetricsFromJoints,
+  computeUpperBodyMetrics as computeUpperBodyMetricsFromJoints,
+  getMetricValueFromJoints as computeMetricValueFromJoints
+} from "./analysis/metricFormulas";
+import { ensureTwoParagraphSuggestion, splitSuggestionSections } from "./analysis/suggestionText";
+import {
+  callAiAgent,
+  extractJsonObject,
+  isSuggestionAgentBlocked,
+  blockSuggestionAgentFor
+} from "./ai/agentClient";
+import {
+  buildEditingAgentSystemPrompt,
+  buildSuggestionAgentSystemPrompt,
+  buildSuggestionAgentHumanPrompt
+} from "./ai/prompts";
 
-class OneEuroFilter {
-  constructor(freq, minCutoff = 1.0, beta = 0.0, dCutoff = 1.0) {
-    this.freq = freq;
-    this.minCutoff = minCutoff;
-    this.beta = beta;
-    this.dCutoff = dCutoff;
-    this.x = null;
-    this.dx = 0;
-    this.lastTime = null;
-  }
-
-  alpha(cutoff) {
-    const te = 1.0 / this.freq;
-    const tau = 1.0 / (2 * Math.PI * cutoff);
-    return 1.0 / (1.0 + tau / te);
-  }
-
-  filter(value) {
-    if (this.x === null) {
-      this.x = value;
-      return value;
-    }
-
-    const dx = (value - this.x) * this.freq;
-    const edx = this.dx + this.alpha(this.dCutoff) * (dx - this.dx);
-    this.dx = edx;
-
-    const cutoff = this.minCutoff + this.beta * Math.abs(edx);
-    const result = this.x + this.alpha(cutoff) * (value - this.x);
-    this.x = result;
-    return result;
-  }
-}
-
-const readClientEnv = (key) => {
-  const value = process.env[key];
-  return typeof value === "string" ? value.trim() : "";
-};
 
 export default function Analysis() {
   const location = useLocation();
@@ -55,6 +107,8 @@ export default function Analysis() {
   const [selectedView, setSelectedView] = useState(initialState.view || "");
   const [heightCm, setHeightCm] = useState(initialState.heightCm || "");
   const [weightKg, setWeightKg] = useState(initialState.weightKg || "");
+  // Kept for the commented-out pose-backend code paths.
+  // eslint-disable-next-line no-unused-vars
   const [isUploading, setIsUploading] = useState(false);
   const [isFramesLoading, setIsFramesLoading] = useState(false);
   const [isMeshLoading, setIsMeshLoading] = useState(false);
@@ -77,6 +131,11 @@ export default function Analysis() {
   const [currentFrameIndex, setCurrentFrameIndex] = useState(0);
   const [jointsData, setJointsData] = useState(null);
   const [frameImage, setFrameImage] = useState(null);
+  const [frameImageRenderVersion, setFrameImageRenderVersion] = useState(0);
+  const [showOverlay, setShowOverlay] = useState(true);
+  const [overlay2DKeypoints, setOverlay2DKeypoints] = useState(null);
+  const [isPoseDetecting, setIsPoseDetecting] = useState(false);
+  const [poseDetectorReady, setPoseDetectorReady] = useState(false);
   const [upperBodyMetrics, setUpperBodyMetrics] = useState(null);
   const [lowerBodyMetrics, setLowerBodyMetrics] = useState(null);
   const [selectedMetric, setSelectedMetric] = useState(null);
@@ -91,12 +150,18 @@ export default function Analysis() {
   const [showOriginalSkeleton, setShowOriginalSkeleton] = useState(true);
   const [showingSkeletonView, setShowingSkeletonView] = useState(true);
   const [hasAnalyzed, setHasAnalyzed] = useState(false);
+  // Pre-saved example clips replace the upload + SAM-3D pipeline.
+  const [exampleCatalog, setExampleCatalog] = useState([]);
+  const [isExampleDialogOpen, setIsExampleDialogOpen] = useState(true);
+  const [isCatalogLoading, setIsCatalogLoading] = useState(true);
+  const [activeExample, setActiveExample] = useState(null);
+  const [exampleError, setExampleError] = useState(null);
   const [isEditMode, setIsEditMode] = useState(false);
   const [isChangesBubbleOpen, setIsChangesBubbleOpen] = useState(false);
   const [changesSnapshot, setChangesSnapshot] = useState([]);
   const [userModifiedFrames, setUserModifiedFrames] = useState([]);
   const [editedVersion, setEditedVersion] = useState(0);
-  
+
   // Undo/Redo history (max 5 entries each)
   const [undoHistory, setUndoHistory] = useState([]);
   const [redoHistory, setRedoHistory] = useState([]);
@@ -136,46 +201,6 @@ export default function Analysis() {
     phases: [] // Array of selected phases: 'preBacklift', 'backliftToContact', 'postContact'
   });
 
-  const getDefaultCustomMetricRanges = (type = "angle") => {
-    if (type === "distance") {
-      return {
-        direction: "asc",
-        gradeOrder: ["elite", "great", "good", "average"],
-        minLimit: 0,
-        maxLimit: 1,
-        elite: { min: 0.2, max: 0.35 },
-        great: { min: 0.35, max: 0.5 },
-        good: { min: 0.5, max: 0.7 },
-        average: { min: 0.7, max: 0.9 }
-      };
-    }
-    return {
-      direction: "asc",
-      gradeOrder: ["elite", "great", "good", "average"],
-      minLimit: -180,
-      maxLimit: 180,
-      elite: { min: -20, max: 20 },
-      great: { min: 20, max: 50 },
-      good: { min: 50, max: 90 },
-      average: { min: 90, max: 140 }
-    };
-  };
-
-  const getCustomMetricDomain = (type = "angle") => (
-    type === "distance"
-      ? { min: 0, max: 1, step: 0.01, decimals: 2 }
-      : { min: -180, max: 180, step: 1, decimals: 0 }
-  );
-
-  const getDefaultCustomMetricData = (type = "angle") => ({
-    name: "",
-    description: "",
-    type,
-    selectedPoints: [],
-    ranges: getDefaultCustomMetricRanges(type),
-    phases: []
-  });
-
   // Chat state for skeleton editing assistant
   const [isChatOpen, setIsChatOpen] = useState(false);
   const [chatMessages, setChatMessages] = useState([]);
@@ -183,16 +208,6 @@ export default function Analysis() {
   const [isChatLoading, setIsChatLoading] = useState(false);
   const [isListening, setIsListening] = useState(false);
   const [chatError, setChatError] = useState(null);
-  const [groqApiKey, setGroqApiKey] = useState(() => {
-    const envKey = readClientEnv("REACT_APP_GROQ_API_KEY");
-    if (envKey) return envKey;
-    try {
-      return (localStorage.getItem("groq_api_key") || "").trim();
-    } catch {
-      return "";
-    }
-  });
-  const [showApiKeyInput, setShowApiKeyInput] = useState(false);
   const [metricSuggestionTextMap, setMetricSuggestionTextMap] = useState({});
   const [metricSuggestionLoadingMap, setMetricSuggestionLoadingMap] = useState({});
   const recognitionRef = useRef(null);
@@ -200,11 +215,14 @@ export default function Analysis() {
   const metricSuggestionInFlightRef = useRef(new Set());
 
   const meshContainerRef = useRef(null);
+  const frameViewerImageRef = useRef(null);
+  const frameViewerOverlayRef = useRef(null);
   const skeletonContainerRef = useRef(null);
   const skeletonPanelRef = useRef(null);
   const meshWrapperRef = useRef(null);
   const skeletonWrapperRef = useRef(null);
   const meshRendererRef = useRef(null);
+  const skeletonRendererRef = useRef(null);
   const meshCleanupRef = useRef(null);
   const sharedRotationRef = useRef({ x: 0, y: 0, z: 0 });
   const sharedRotationQuatRef = useRef(new THREE.Quaternion());
@@ -231,10 +249,21 @@ export default function Analysis() {
   const gizmoGroupRef = useRef(null);
   const axisMeshesRef = useRef([]);
   const movementTimeoutRef = useRef(null);
+  // Kept for the commented-out pose-backend code paths.
+  // eslint-disable-next-line no-unused-vars
   const fileInputRef = useRef(null);
   const personLoadRequestRef = useRef(0);
   const customRangeBarRef = useRef(null);
   const selectJointForPanelRef = useRef(null);
+  const poseCacheRef = useRef(createPoseCache());
+  const poseDetectionAbortRef = useRef(0);
+  const poseDetectionRunningRef = useRef(false);
+  const pendingPoseDetectionRef = useRef(null);
+  const currentFrameIndexRef = useRef(currentFrameIndex);
+  const frameImageLoadRequestRef = useRef(0);
+  const activeExampleRef = useRef(null);
+  // Kept for the commented-out pose-backend code paths.
+  // eslint-disable-next-line no-unused-vars
   const API = readClientEnv("REACT_APP_NGROK_CHANNEL") || readClientEnv("REACT_APP_API_BASE");
   const savedSequenceStorageKey = `saved_sequences_${person}`;
 
@@ -244,20 +273,26 @@ export default function Analysis() {
   }, [selectedMetric]);
 
   useEffect(() => {
-    if (!API) {
-      console.error(
-        "Missing API base URL. Set REACT_APP_NGROK_CHANNEL or REACT_APP_API_BASE in the project root .env, then restart the dev server."
-      );
-    }
-  }, [API]);
+    activeExampleRef.current = activeExample;
+  }, [activeExample]);
+
+  // The pose backend is not called while the app runs on pre-saved examples,
+  // so a missing API base URL is no longer an error.
+  // useEffect(() => {
+  //   if (!API) {
+  //     console.error(
+  //       "Missing API base URL. Set REACT_APP_NGROK_CHANNEL or REACT_APP_API_BASE in the project root .env, then restart the dev server."
+  //     );
+  //   }
+  // }, [API]);
 
   useEffect(() => {
     highlightedJointsRef.current = highlightedJoints;
   }, [highlightedJoints]);
 
   useEffect(() => {
-  metricAnnotationVisibleRef.current = metricAnnotationVisible;
-}, [metricAnnotationVisible]);
+    metricAnnotationVisibleRef.current = metricAnnotationVisible;
+  }, [metricAnnotationVisible]);
 
   useEffect(() => {
     showOriginalSkeletonRef.current = showOriginalSkeleton;
@@ -282,6 +317,18 @@ export default function Analysis() {
       if (movementTimeoutRef.current) {
         clearTimeout(movementTimeoutRef.current);
         movementTimeoutRef.current = null;
+      }
+      if (meshCleanupRef.current) {
+        meshCleanupRef.current();
+        meshCleanupRef.current = null;
+      }
+      if (meshRendererRef.current) {
+        meshRendererRef.current.dispose();
+        meshRendererRef.current = null;
+      }
+      if (skeletonRendererRef.current) {
+        skeletonRendererRef.current.dispose();
+        skeletonRendererRef.current = null;
       }
     };
   }, []);
@@ -317,7 +364,94 @@ export default function Analysis() {
     setChangesSnapshot([]);
     setUserModifiedFrames([]);
     setBuiltInMetricOverrides({});
+    // Clear pose detection cache for new person
+    poseCacheRef.current.clear();
+    setOverlay2DKeypoints(null);
+    poseDetectionAbortRef.current += 1;
   }, [person]);
+
+  // Initialize the pose detector (MoveNet) on mount
+  useEffect(() => {
+    initPoseDetector().then((ready) => {
+      setPoseDetectorReady(ready);
+    });
+  }, []);
+
+  // Run 2D pose detection whenever a new frame image is rendered
+  if (currentFrameIndexRef.current !== currentFrameIndex) {
+    // Invalidate the previous frame during render, before a cached image can
+    // fire its load event. A passive effect is too late for blob URLs.
+    poseDetectionAbortRef.current += 1;
+  }
+  currentFrameIndexRef.current = currentFrameIndex;
+
+  const runPoseDetectionOnCurrentFrame = useCallback(async (imageElement, frameIndex) => {
+    const imgEl = imageElement || frameViewerImageRef.current;
+    if (!imgEl || !imgEl.naturalWidth || !imgEl.naturalHeight) return;
+    if (!poseDetectorReady) return;
+
+    const frameIdx = Number.isInteger(frameIndex) ? frameIndex : currentFrameIndexRef.current;
+    const imageSrc = imgEl.currentSrc || imgEl.src;
+
+    // Check cache first
+    if (poseCacheRef.current.has(frameIdx)) {
+      if (currentFrameIndexRef.current === frameIdx) {
+        setOverlay2DKeypoints(poseCacheRef.current.get(frameIdx));
+      }
+      return;
+    }
+
+    const requestId = ++poseDetectionAbortRef.current;
+    const requestedDetection = { imgEl, frameIdx, imageSrc, requestId };
+
+    // MoveNet's detector is not safe or useful to run concurrently. During
+    // playback, retain only the newest requested frame and process it as soon
+    // as the current inference finishes.
+    if (poseDetectionRunningRef.current) {
+      pendingPoseDetectionRef.current = requestedDetection;
+      return;
+    }
+
+    poseDetectionRunningRef.current = true;
+    setIsPoseDetecting(true);
+    try {
+      let detection = requestedDetection;
+      while (detection) {
+        pendingPoseDetectionRef.current = null;
+
+        const sourceStillMatches =
+          (detection.imgEl.currentSrc || detection.imgEl.src) === detection.imageSrc;
+        if (sourceStillMatches && !poseCacheRef.current.has(detection.frameIdx)) {
+          const keypoints = await detectPose(detection.imgEl);
+          poseCacheRef.current.set(detection.frameIdx, keypoints);
+
+          if (
+            currentFrameIndexRef.current === detection.frameIdx &&
+            poseDetectionAbortRef.current === detection.requestId
+          ) {
+            setOverlay2DKeypoints(keypoints);
+          }
+        }
+
+        detection = pendingPoseDetectionRef.current;
+      }
+    } catch (err) {
+      console.error("Pose detection error:", err);
+    } finally {
+      poseDetectionRunningRef.current = false;
+      setIsPoseDetecting(false);
+    }
+  }, [poseDetectorReady]);
+
+  useEffect(() => {
+    // Never display keypoints from the previous frame while the next image is
+    // loading. Restore an existing cached result when scrubbing backwards.
+    setOverlay2DKeypoints(
+      poseCacheRef.current.has(currentFrameIndex)
+        ? poseCacheRef.current.get(currentFrameIndex)
+        : null
+    );
+  }, [currentFrameIndex]);
 
   const recordUserModifiedFrame = useCallback((frameIdx) => {
     if (!Number.isInteger(frameIdx) || frameIdx < 0) return;
@@ -329,10 +463,10 @@ export default function Analysis() {
           .map((entry) => (
             entry.frameIndex === frameIdx
               ? {
-                  ...entry,
-                  editCount: (entry.editCount || 0) + 1,
-                  lastEditedAt: now
-                }
+                ...entry,
+                editCount: (entry.editCount || 0) + 1,
+                lastEditedAt: now
+              }
               : entry
           ))
           .sort((a, b) => b.lastEditedAt - a.lastEditedAt);
@@ -404,7 +538,7 @@ export default function Analysis() {
       strideLength: [majorKeypoints.L_Ankle, majorKeypoints.R_Ankle],
       frontKneeAngle: [majorKeypoints.L_Hip, majorKeypoints.L_Knee, majorKeypoints.L_Ankle],
       frontFootOrientation: [majorKeypoints.L_Ankle, majorKeypoints.L_Foot],
-      
+
       // Upper Body Metrics
       trunkInclination: [majorKeypoints.Pelvis, majorKeypoints.Spine3, majorKeypoints.Neck],
       shoulderRotation: [majorKeypoints.L_Shoulder, majorKeypoints.L_Elbow, majorKeypoints.R_Shoulder, majorKeypoints.R_Elbow],
@@ -426,82 +560,14 @@ export default function Analysis() {
     return Array.isArray(customMetric?.selectedPoints) ? customMetric.selectedPoints : [];
   };
 
-  const cloneFrameSequence = (sequence) =>
-    (sequence || []).map((frame) => (
-      frame ? frame.map((joint) => [...joint]) : null
-    ));
-
-  const normalizeModifiedFrames = (value) => {
-    if (!Array.isArray(value)) return [];
-    const normalized = [];
-    const seen = new Set();
-
-    value.forEach((entry) => {
-      let frameIndex = null;
-      let editCount = 1;
-      let lastEditedAt = Date.now();
-
-      if (Number.isInteger(entry)) {
-        frameIndex = entry;
-      } else if (entry && typeof entry === "object") {
-        frameIndex = Number.isInteger(entry.frameIndex) ? entry.frameIndex : null;
-        if (Number.isFinite(entry.editCount) && entry.editCount > 0) {
-          editCount = Math.round(entry.editCount);
-        }
-        if (Number.isFinite(entry.lastEditedAt) && entry.lastEditedAt > 0) {
-          lastEditedAt = entry.lastEditedAt;
-        }
-      }
-
-      if (!Number.isInteger(frameIndex) || frameIndex < 0) return;
-      if (seen.has(frameIndex)) return;
-      seen.add(frameIndex);
-      normalized.push({ frameIndex, editCount, lastEditedAt });
-    });
-
-    return normalized.sort((a, b) => b.lastEditedAt - a.lastEditedAt);
-  };
-
-  function normalizeSavedSequenceRecord(record) {
-    if (!record) return null;
-    const id = record.id || record.sequenceId || record._id || `${record.name || "sequence"}_${record.createdAt || Date.now()}`;
-    const name = record.name || "Untitled Sequence";
-    const createdAt = record.createdAt || new Date().toISOString();
-    const framesData = record.frames || record.coordinates || record.joints || [];
-    const savedModifiedFrames = normalizeModifiedFrames(
-      record.userModifiedFrames || record.modifiedFrames || []
-    );
-    return {
-      id: String(id),
-      name,
-      createdAt,
-      frames: cloneFrameSequence(framesData),
-      frameCount: Array.isArray(framesData) ? framesData.length : 0,
-      userModifiedFrames: savedModifiedFrames
-    };
-  }
-
+  // Saved-sequence storage lives in ./analysis/savedSequences; these wrappers
+  // bind the per-person storage key.
   function getSavedSequencesFromLocal() {
-    try {
-      const raw = localStorage.getItem(savedSequenceStorageKey);
-      if (!raw) return [];
-      const parsed = JSON.parse(raw);
-      if (!Array.isArray(parsed)) return [];
-      return parsed
-        .map((entry) => normalizeSavedSequenceRecord(entry))
-        .filter(Boolean)
-        .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-    } catch {
-      return [];
-    }
+    return readSavedSequences(savedSequenceStorageKey);
   }
 
   function persistSavedSequencesToLocal(list) {
-    try {
-      localStorage.setItem(savedSequenceStorageKey, JSON.stringify(list));
-    } catch (err) {
-      console.error("Failed to persist saved sequences locally:", err);
-    }
+    writeSavedSequences(savedSequenceStorageKey, list);
   }
 
   const handleSaveSequence = async () => {
@@ -548,10 +614,10 @@ export default function Analysis() {
 
   const handleLoadSequence = (sequence) => {
     if (!sequence || !Array.isArray(sequence.frames) || sequence.frames.length === 0) return;
-    
+
     // Save to undo history before loading sequence
     saveToUndoHistory();
-    
+
     skeletonFramesRef.current = cloneFrameSequence(sequence.frames);
     setUserModifiedFrames(normalizeModifiedFrames(sequence.userModifiedFrames || []));
     setCurrentFrameIndex(0);
@@ -573,33 +639,33 @@ export default function Analysis() {
     persistSavedSequencesToLocal(updated);
   };
 
-  const formatSequenceTimestamp = (isoDate) => {
-    const date = new Date(isoDate);
-    if (Number.isNaN(date.getTime())) return "Unknown time";
-    return date.toLocaleString();
-  };
+  // Pre-saved examples replace GET /people — the detected-person list is just
+  // the example the user picked.
+  // const loadPeople = useCallback(async () => {
+  //   try {
+  //     const response = await fetch(`${API}/people`, {
+  //       cache: "no-store",
+  //       headers: {
+  //         'ngrok-skip-browser-warning': 'true'
+  //       }
+  //     });
+  //     if (!response.ok) return [];
+  //     const data = await response.json();
+  //     const normalized = Array.isArray(data) ? data : [];
+  //     setPeople(normalized);
+  //     return normalized;
+  //   } catch (err) {
+  //     console.error("Error loading people:", err);
+  //     return [];
+  //   }
+  // }, [API]);
 
-  const loadPeople = useCallback(async () => {
-    try {
-      const response = await fetch(`${API}/people`, { 
-  cache: "no-store",
-  headers: {
-    'ngrok-skip-browser-warning': 'true'
-  }
-});
-      if (!response.ok) return [];
-      const data = await response.json();
-      const normalized = Array.isArray(data) ? data : [];
-      setPeople(normalized);
-      return normalized;
-    } catch (err) {
-      console.error("Error loading people:", err);
-      return [];
-    }
-  }, [API]);
-
+  // Kept for the commented-out pose-backend code paths.
+  // eslint-disable-next-line no-unused-vars
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+  // Kept for the commented-out pose-backend code paths.
+  // eslint-disable-next-line no-unused-vars
   const clearPersonAssetCache = (pid) => {
     if (!pid) return;
     const keysToDelete = [];
@@ -613,112 +679,140 @@ export default function Analysis() {
     keysToDelete.forEach((key) => sessionStorage.removeItem(key));
   };
 
-  const preloadAssetsForPerson = useCallback(async (pid, frameFiles) => {
-    if (!pid || !Array.isArray(frameFiles) || frameFiles.length === 0) return;
+  // Example assets are static files, so "preloading" is just pointing the
+  // viewer's sessionStorage cache at their URLs — no blobs to download.
+  const preloadAssetsForPerson = useCallback((pid, frameFiles, clip) => {
+    if (!pid || !clip || !Array.isArray(frameFiles) || frameFiles.length === 0) return;
 
     setIsPreloadingAssets(true);
     setLoadingProgress(0);
-    clearPersonAssetCache(pid);
+    clearExampleAssetCache(pid);
+    seedExampleAssetCache(clip, pid, frameFiles);
+    setLoadingProgress(100);
+    setIsPreloadingAssets(false);
+  }, []);
 
-    const totalTasks = frameFiles.length * 2;
-    let completedTasks = 0;
-    const updateProgress = () => {
-      completedTasks += 1;
-      setLoadingProgress(Math.min(100, Math.round((completedTasks / totalTasks) * 100)));
-    };
+  // Previously this downloaded every glb and frame image from the backend:
+  // const preloadAssetsForPerson = useCallback(async (pid, frameFiles) => {
+  //   if (!pid || !Array.isArray(frameFiles) || frameFiles.length === 0) return;
+  //
+  //   setIsPreloadingAssets(true);
+  //   setLoadingProgress(0);
+  //   clearPersonAssetCache(pid);
+  //
+  //   const totalTasks = frameFiles.length * 2;
+  //   let completedTasks = 0;
+  //   const updateProgress = () => {
+  //     completedTasks += 1;
+  //     setLoadingProgress(Math.min(100, Math.round((completedTasks / totalTasks) * 100)));
+  //   };
+  //
+  //   try {
+  //     for (let i = 0; i < frameFiles.length; i += 1) {
+  //       const frameFile = frameFiles[i];
+  //       const modelRes = await fetch(`${API}/models/${pid}/${frameFile}`, {
+  //         cache: "no-store",
+  //         headers: { 'ngrok-skip-browser-warning': 'true' }
+  //       });
+  //       if (modelRes.ok) {
+  //         const modelBlob = await modelRes.blob();
+  //         sessionStorage.setItem(`glb_file_${pid}_${i}`, URL.createObjectURL(modelBlob));
+  //       }
+  //       updateProgress();
+  //     }
+  //
+  //     for (let i = 0; i < frameFiles.length; i += 1) {
+  //       const frameImageName = frameFiles[i].replace(".glb", ".jpg");
+  //       const imageRes = await fetch(`${API}/frames/${frameImageName}`, {
+  //         cache: "no-store",
+  //         headers: { 'ngrok-skip-browser-warning': 'true' }
+  //       });
+  //       if (imageRes.ok) {
+  //         const imageBlob = await imageRes.blob();
+  //         sessionStorage.setItem(`frame_image_${pid}_${i}`, URL.createObjectURL(imageBlob));
+  //       }
+  //       updateProgress();
+  //     }
+  //   } finally {
+  //     setLoadingProgress(100);
+  //     setIsPreloadingAssets(false);
+  //   }
+  // }, [API]);
 
-    try {
-      for (let i = 0; i < frameFiles.length; i += 1) {
-        const frameFile = frameFiles[i];
-        const modelRes = await fetch(`${API}/models/${pid}/${frameFile}`, { 
-  cache: "no-store",
-  headers: {
-    'ngrok-skip-browser-warning': 'true'
-  }
-});
-        if (modelRes.ok) {
-          const modelBlob = await modelRes.blob();
-          const modelUrl = URL.createObjectURL(modelBlob);
-          sessionStorage.setItem(`glb_file_${pid}_${i}`, modelUrl);
-        }
-        updateProgress();
-      }
+  // useEffect(() => {
+  //   loadPeople();
+  // }, [loadPeople]);
 
-      for (let i = 0; i < frameFiles.length; i += 1) {
-        const frameFile = frameFiles[i];
-        const frameImageName = frameFile.replace(".glb", ".jpg");
-        
-const imageRes = await fetch(`${API}/frames/${frameImageName}`, { 
-  cache: "no-store",
-  headers: {
-    'ngrok-skip-browser-warning': 'true'
-  }
-});
-        if (imageRes.ok) {
-          const imageBlob = await imageRes.blob();
-          const imageUrl = URL.createObjectURL(imageBlob);
-          sessionStorage.setItem(`frame_image_${pid}_${i}`, imageUrl);
-        }
-        updateProgress();
-      }
-    } finally {
-      setLoadingProgress(100);
-      setIsPreloadingAssets(false);
-    }
-  }, [API]);
-
+  // Read the example catalogue once on mount and show the picker straight away.
   useEffect(() => {
-    loadPeople();
-  }, [loadPeople]);
-
-  const handleVideoUpload = async (event) => {
-    const file = event.target.files?.[0];
-    if (!file) return;
-
-    setIsUploading(true);
-    try {
-      const formData = new FormData();
-      formData.append("video", file);
-      const response = await fetch(`${API}/upload`, {
-        method: "POST",
-        body: formData
-      });
-      if (!response.ok) {
-        throw new Error("Upload request failed");
+    let cancelled = false;
+    (async () => {
+      setIsCatalogLoading(true);
+      const clips = await loadExampleCatalog();
+      if (cancelled) return;
+      setExampleCatalog(clips);
+      setIsCatalogLoading(false);
+      if (clips.length === 0) {
+        setExampleError("No examples found in public/examples.");
       }
-      const payload = await response.json().catch(() => ({}));
-      const processedPeople = Array.isArray(payload?.people) ? payload.people : [];
-      const clearAssetCaches = () => {
-        const keysToDelete = [];
-        for (let i = 0; i < sessionStorage.length; i += 1) {
-          const key = sessionStorage.key(i);
-          if (!key) continue;
-          if (key.startsWith("glb_file_") || key.startsWith("frame_image_")) {
-            keysToDelete.push(key);
-          }
-        }
-        keysToDelete.forEach((key) => sessionStorage.removeItem(key));
-      };
-      clearAssetCaches();
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
-      if (processedPeople.length > 0) {
-        const normalized = [...processedPeople].sort();
-        setPeople(normalized);
-      }
-      await loadPeople();
-      setSelectedPerson("");
-      setCurrentFrameIndex(0);
-      setShowingSkeletonView(true);
-    } catch (err) {
-      console.error("Upload failed:", err);
-      alert("Upload failed. Backend not running.");
-    } finally {
-      setIsUploading(false);
-      event.target.value = "";
-    }
-  };
+
+  // Upload is disabled while the app runs on pre-saved examples; the button now
+  // reopens the example picker instead of POSTing a video to the pipeline.
+  // const handleVideoUpload = async (event) => {
+  //   const file = event.target.files?.[0];
+  //   if (!file) return;
+  //
+  //   setIsUploading(true);
+  //   try {
+  //     const formData = new FormData();
+  //     formData.append("video", file);
+  //     const response = await fetch(`${API}/upload`, {
+  //       method: "POST",
+  //       body: formData
+  //     });
+  //     if (!response.ok) {
+  //       throw new Error("Upload request failed");
+  //     }
+  //     const payload = await response.json().catch(() => ({}));
+  //     const processedPeople = Array.isArray(payload?.people) ? payload.people : [];
+  //     const clearAssetCaches = () => {
+  //       const keysToDelete = [];
+  //       for (let i = 0; i < sessionStorage.length; i += 1) {
+  //         const key = sessionStorage.key(i);
+  //         if (!key) continue;
+  //         if (key.startsWith("glb_file_") || key.startsWith("frame_image_")) {
+  //           keysToDelete.push(key);
+  //         }
+  //       }
+  //       keysToDelete.forEach((key) => sessionStorage.removeItem(key));
+  //     };
+  //     clearAssetCaches();
+  //
+  //     if (processedPeople.length > 0) {
+  //       const normalized = [...processedPeople].sort();
+  //       setPeople(normalized);
+  //     }
+  //     await loadPeople();
+  //     setSelectedPerson("");
+  //     setCurrentFrameIndex(0);
+  //     setShowingSkeletonView(true);
+  //   } catch (err) {
+  //     console.error("Upload failed:", err);
+  //     alert("Upload failed. Backend not running.");
+  //   } finally {
+  //     setIsUploading(false);
+  //     event.target.value = "";
+  //   }
+  // };
 
   const loadFrameImage = async (index) => {
+    const requestId = ++frameImageLoadRequestRef.current;
     try {
       if (frames.length === 0) return;
       const frameFilename = frames[index];
@@ -726,23 +820,44 @@ const imageRes = await fetch(`${API}/frames/${frameImageName}`, {
 
       const cachedUrl = sessionStorage.getItem(`frame_image_${person}_${index}`);
       if (cachedUrl) {
-        setFrameImage(cachedUrl);
+        if (
+          frameImageLoadRequestRef.current === requestId &&
+          currentFrameIndexRef.current === index
+        ) {
+          setFrameImage(cachedUrl);
+        }
         return;
       }
 
-      const frameImageName = frameFilename.replace(".glb", ".jpg");
-      const imgRes = await fetch(`${API}/frames/${frameImageName}`, {
-  headers: {
-    'ngrok-skip-browser-warning': 'true'
-  }
-});
-
-      if (imgRes.ok) {
-        const blob = await imgRes.blob();
-        const url = URL.createObjectURL(blob);
+      // Cache miss: resolve the static example URL instead of calling
+      // GET /frames/{filename} on the pose backend.
+      const clip = activeExampleRef.current;
+      if (!clip) return;
+      const url = exampleFrameImageUrl(clip, frameFilename.replace(".glb", ""));
+      sessionStorage.setItem(`frame_image_${person}_${index}`, url);
+      if (
+        frameImageLoadRequestRef.current === requestId &&
+        currentFrameIndexRef.current === index
+      ) {
         setFrameImage(url);
-        sessionStorage.setItem(`frame_image_${person}_${index}`, url);
       }
+
+      // const frameImageName = frameFilename.replace(".glb", ".jpg");
+      // const imgRes = await fetch(`${API}/frames/${frameImageName}`, {
+      //   headers: { 'ngrok-skip-browser-warning': 'true' }
+      // });
+      //
+      // if (imgRes.ok) {
+      //   const blob = await imgRes.blob();
+      //   const url = URL.createObjectURL(blob);
+      //   sessionStorage.setItem(`frame_image_${person}_${index}`, url);
+      //   if (
+      //     frameImageLoadRequestRef.current === requestId &&
+      //     currentFrameIndexRef.current === index
+      //   ) {
+      //     setFrameImage(url);
+      //   }
+      // }
     } catch (err) {
       console.error("Error loading frame image:", err);
     }
@@ -777,7 +892,7 @@ const imageRes = await fetch(`${API}/frames/${frameImageName}`, {
   }, []);
 
   const setupMouseControls = useCallback((container, isMesh = false) => {
-    if (!container) return () => {};
+    if (!container) return () => { };
 
     let dragMode = null;
     let lastArcballVec = null;
@@ -1003,18 +1118,6 @@ const imageRes = await fetch(`${API}/frames/${frameImageName}`, {
     setChangesSnapshot(computeChangesAgainstOriginalPose());
   }, [isChangesBubbleOpen, editedVersion, currentFrameIndex, computeChangesAgainstOriginalPose]);
 
-  const METRIC_LABELS = {
-    stanceWidth: "Stance Width",
-    strideLength: "Stride Length",
-    frontKneeAngle: "Front Knee Angle",
-    frontFootOrientation: "Front Foot Orientation",
-    trunkInclination: "Trunk Inclination",
-    shoulderRotation: "Shoulder Rotation",
-    hipRotation: "Hip Rotation",
-    frontElbowAngle: "Front Elbow Angle",
-    headPosition: "Head Position (relative)"
-  };
-
   const getMetricsUsingJoint = (jointIndex) => {
     const metricJointsMap = getMetricJointsMap();
     return Object.entries(metricJointsMap)
@@ -1085,302 +1188,6 @@ const imageRes = await fetch(`${API}/frames/${frameImageName}`, {
     });
 
     return group;
-  };
-
-  const createAxisGizmo = () => {
-    const group = new THREE.Group();
-    const axisMeshes = [];
-
-    const shaftLen = 0.25;
-    const coneLen = 0.08;
-    const shaftRadius = 0.012;
-    const coneRadius = 0.03;
-
-    const shaftGeo = new THREE.CylinderGeometry(shaftRadius, shaftRadius, shaftLen, 12);
-    const coneGeo = new THREE.ConeGeometry(coneRadius, coneLen, 12);
-
-    const buildAxis = (color, axis) => {
-      const axisGroup = new THREE.Group();
-      const mat = new THREE.MeshStandardMaterial({ color, roughness: 0.4, metalness: 0.1 });
-
-      const shaft = new THREE.Mesh(shaftGeo, mat);
-      shaft.position.y = shaftLen / 2;
-      const cone = new THREE.Mesh(coneGeo, mat);
-      cone.position.y = shaftLen + coneLen / 2;
-
-      axisGroup.add(shaft);
-      axisGroup.add(cone);
-
-      if (axis === "x") axisGroup.rotation.z = -Math.PI / 2;
-      if (axis === "z") axisGroup.rotation.x = Math.PI / 2;
-
-      axisGroup.traverse((node) => {
-        if (node.isMesh) {
-          node.userData.isAxis = true;
-          node.userData.axis = axis;
-          axisMeshes.push(node);
-        }
-      });
-
-      group.add(axisGroup);
-    };
-
-    buildAxis(0xff4d4d, "x");
-    buildAxis(0x4dff4d, "y");
-    buildAxis(0x4d7bff, "z");
-
-    axisMeshesRef.current = axisMeshes;
-    return group;
-  };
-
-  function createConicalBone(start, end, color = 0xffffff) {
-    const direction = new THREE.Vector3().subVectors(end, start);
-    const length = direction.length();
-
-    const radiusTop = 0.02;
-    const radiusBottom = 0.006;
-
-    const geometry = new THREE.CylinderGeometry(
-      radiusBottom,
-      radiusTop,
-      length,
-      12,
-      1,
-      false
-    );
-
-    const material = new THREE.MeshStandardMaterial({
-      color,
-      roughness: 0.4,
-      metalness: 0.1
-    });
-
-    const bone = new THREE.Mesh(geometry, material);
-
-    const midpoint = new THREE.Vector3().addVectors(start, end).multiplyScalar(0.5);
-    bone.position.copy(midpoint);
-
-    bone.quaternion.setFromUnitVectors(
-      new THREE.Vector3(0, 1, 0),
-      direction.normalize()
-    );
-
-    return bone;
-  }
-
-  const KEYPOINT_RADIUS = 0.025;
-  const KEYPOINT_DEFAULT_COLOR = 0xd4dde4;
-  const KEYPOINT_HIGHLIGHT_COLOR = "#4da3ff";
-  const ANNOTATION_PRIMARY_COLOR = "#4da3ff";
-  const ANNOTATION_SECONDARY_COLOR = "#8bbdff";
-  const ANNOTATION_BONE_COLOR = "#8fa3b0";
-
-  function createKeypoint(position, color = KEYPOINT_DEFAULT_COLOR) {
-    const geometry = new THREE.SphereGeometry(KEYPOINT_RADIUS, 20, 20);
-    const material = new THREE.MeshStandardMaterial({
-      color,
-      emissive: color,
-      emissiveIntensity: 0.25
-    });
-
-    const sphere = new THREE.Mesh(geometry, material);
-    sphere.position.copy(position);
-    return sphere;
-  }
-
-  const extractFrameJoints = (frameData) => {
-    let joints = frameData?.pred_joint_coords || frameData?.mhr_joints || frameData?.joints;
-    if (!joints || !Array.isArray(joints) || joints.length === 0) return null;
-    if (joints.length > 1) joints = joints.slice(1);
-    return joints;
-  };
-
-  const centerJointsOnPelvis = (joints) => {
-    if (!joints || joints.length === 0) return null;
-    const pelvis = joints[0];
-    if (!pelvis) return joints;
-    return joints.map((j) => [j[0] - pelvis[0], j[1] - pelvis[1], j[2] - pelvis[2]]);
-  };
-
-  const applyBoneConstraints = (joints, bonePairs, restLengths) => {
-    if (!joints || !bonePairs || !restLengths) return;
-    for (let i = 0; i < bonePairs.length; i++) {
-      const [aIdx, bIdx] = bonePairs[i];
-      const a = joints[aIdx];
-      const b = joints[bIdx];
-      if (!a || !b) continue;
-      const dx = b[0] - a[0];
-      const dy = b[1] - a[1];
-      const dz = b[2] - a[2];
-      const len = Math.sqrt(dx * dx + dy * dy + dz * dz);
-      if (len < 1e-6) continue;
-      const restLen = restLengths[i];
-      const scale = restLen / len;
-      joints[bIdx] = [a[0] + dx * scale, a[1] + dy * scale, a[2] + dz * scale];
-    }
-  };
-
-  const clampScalar = (value, min, max) => Math.max(min, Math.min(max, value));
-  const add3 = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
-  const sub3 = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
-  const scale3 = (v, s) => [v[0] * s, v[1] * s, v[2] * s];
-  const dot3 = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-  const cross3 = (a, b) => [
-    a[1] * b[2] - a[2] * b[1],
-    a[2] * b[0] - a[0] * b[2],
-    a[0] * b[1] - a[1] * b[0]
-  ];
-  const norm3 = (v) => Math.sqrt(dot3(v, v));
-  const normalize3 = (v) => {
-    const len = norm3(v);
-    return len < 1e-8 ? null : scale3(v, 1 / len);
-  };
-  const lerp3 = (a, b, t) => [
-    a[0] + (b[0] - a[0]) * t,
-    a[1] + (b[1] - a[1]) * t,
-    a[2] + (b[2] - a[2]) * t
-  ];
-  const projectOntoPlane = (v, normal) => {
-    const nLenSq = dot3(normal, normal);
-    if (nLenSq < 1e-8) return [...v];
-    const s = dot3(v, normal) / nLenSq;
-    return sub3(v, scale3(normal, s));
-  };
-  const smoothstep = (t) => {
-    const x = clampScalar(t, 0, 1);
-    return x * x * (3 - 2 * x);
-  };
-
-  const dist3 = (a, b) => {
-    const dx = b[0] - a[0];
-    const dy = b[1] - a[1];
-    const dz = b[2] - a[2];
-    return Math.sqrt(dx * dx + dy * dy + dz * dz);
-  };
-
-  const solveIKChain = (joints, chain, lengths, target, iterations = 8, tolerance = 1e-4) => {
-    if (!joints || !chain || chain.length < 2) return;
-    if (!target || target.length < 3) return;
-    if (!lengths || lengths.length !== chain.length - 1) return;
-    if (lengths.some((len) => !Number.isFinite(len) || len < 0)) return;
-
-    const positions = chain.map((idx) => joints[idx] ? [...joints[idx]] : null);
-    if (positions.some((p) => !p)) return;
-
-    const rootIdx = 0;
-    const endIdx = positions.length - 1;
-    const rootPos = [...positions[rootIdx]];
-
-    const totalLen = lengths.reduce((sum, len) => sum + len, 0);
-    if (totalLen < 1e-6) return;
-    const rootToTarget = dist3(rootPos, target);
-
-    if (rootToTarget >= totalLen) {
-      if (rootToTarget < 1e-6) return;
-      const dir = [
-        (target[0] - rootPos[0]) / rootToTarget,
-        (target[1] - rootPos[1]) / rootToTarget,
-        (target[2] - rootPos[2]) / rootToTarget
-      ];
-      positions[0] = rootPos;
-      for (let i = 0; i < lengths.length; i++) {
-        positions[i + 1] = [
-          positions[i][0] + dir[0] * lengths[i],
-          positions[i][1] + dir[1] * lengths[i],
-          positions[i][2] + dir[2] * lengths[i]
-        ];
-      }
-    } else {
-      for (let iter = 0; iter < iterations; iter++) {
-        positions[endIdx] = [...target];
-        for (let i = endIdx - 1; i >= 0; i--) {
-          const r = dist3(positions[i + 1], positions[i]);
-          if (r < 1e-6) continue;
-          const lambda = lengths[i] / r;
-          positions[i] = [
-            (1 - lambda) * positions[i + 1][0] + lambda * positions[i][0],
-            (1 - lambda) * positions[i + 1][1] + lambda * positions[i][1],
-            (1 - lambda) * positions[i + 1][2] + lambda * positions[i][2]
-          ];
-        }
-
-        positions[0] = [...rootPos];
-        for (let i = 0; i < endIdx; i++) {
-          const r = dist3(positions[i + 1], positions[i]);
-          if (r < 1e-6) continue;
-          const lambda = lengths[i] / r;
-          positions[i + 1] = [
-            (1 - lambda) * positions[i][0] + lambda * positions[i + 1][0],
-            (1 - lambda) * positions[i][1] + lambda * positions[i + 1][1],
-            (1 - lambda) * positions[i][2] + lambda * positions[i + 1][2]
-          ];
-        }
-
-        if (dist3(positions[endIdx], target) <= tolerance) break;
-      }
-    }
-
-    chain.forEach((idx, i) => {
-      joints[idx] = positions[i];
-    });
-  };
-
-  const enforceHingeConstraint = (joints, restFrame, parentIdx, hingeIdx, childIdx, minDeg, maxDeg) => {
-    const parent = joints[parentIdx];
-    const hinge = joints[hingeIdx];
-    const child = joints[childIdx];
-    if (!parent || !hinge || !child) return;
-
-    const parentVec = sub3(parent, hinge);
-    const childVec = sub3(child, hinge);
-    const parentLen = norm3(parentVec);
-    const childLen = norm3(childVec);
-    if (parentLen < 1e-6 || childLen < 1e-6) return;
-
-    const parentDir = scale3(parentVec, 1 / parentLen);
-    const childDir = scale3(childVec, 1 / childLen);
-    const currentAngle = Math.acos(clampScalar(dot3(parentDir, childDir), -1, 1));
-    const minRad = (minDeg * Math.PI) / 180;
-    const maxRad = (maxDeg * Math.PI) / 180;
-    const clampedAngle = clampScalar(currentAngle, minRad, maxRad);
-
-    let bendDir = projectOntoPlane(childDir, parentDir);
-    let bendDirNorm = normalize3(bendDir);
-
-    let preferredBend = null;
-    if (restFrame && restFrame[parentIdx] && restFrame[hingeIdx] && restFrame[childIdx]) {
-      const restParent = sub3(restFrame[parentIdx], restFrame[hingeIdx]);
-      const restChild = sub3(restFrame[childIdx], restFrame[hingeIdx]);
-      const restNormal = normalize3(cross3(restParent, restChild));
-      if (restNormal) {
-        preferredBend = normalize3(projectOntoPlane(cross3(restNormal, parentDir), parentDir));
-      }
-      if (!preferredBend) {
-        preferredBend = normalize3(projectOntoPlane(restChild, parentDir));
-      }
-    }
-
-    if (!bendDirNorm && preferredBend) {
-      bendDirNorm = preferredBend;
-    }
-    if (!bendDirNorm) {
-      const fallbackAxis = Math.abs(parentDir[1]) < 0.9 ? [0, 1, 0] : [1, 0, 0];
-      bendDir = projectOntoPlane(fallbackAxis, parentDir);
-      bendDirNorm = normalize3(bendDir);
-    }
-    if (!bendDirNorm) return;
-
-    if (preferredBend && dot3(bendDirNorm, preferredBend) < 0) {
-      bendDirNorm = scale3(bendDirNorm, -1);
-    }
-
-    const targetDir = normalize3(add3(
-      scale3(parentDir, Math.cos(clampedAngle)),
-      scale3(bendDirNorm, Math.sin(clampedAngle))
-    ));
-    if (!targetDir) return;
-
-    joints[childIdx] = add3(hinge, scale3(targetDir, childLen));
   };
 
   const applyJointLimitsAndPole = (frameIdx, joints) => {
@@ -1483,63 +1290,6 @@ const imageRes = await fetch(`${API}/frames/${frameImageName}`, {
     }
   };
 
-  const getContiguousFrameGroups = (indices) => {
-    const sorted = [...new Set(indices)]
-      .filter((idx) => Number.isInteger(idx))
-      .sort((a, b) => a - b);
-    if (sorted.length === 0) return [];
-    const groups = [];
-    let group = [sorted[0]];
-    for (let i = 1; i < sorted.length; i++) {
-      const idx = sorted[i];
-      if (idx === sorted[i - 1] + 1) {
-        group.push(idx);
-      } else {
-        groups.push(group);
-        group = [idx];
-      }
-    }
-    groups.push(group);
-    return groups;
-  };
-
-  const computeBoundaryEaseWeights = (indices, totalFrames, edgeSpan = 4, minBoundaryWeight = 0.35) => {
-    const weightMap = new Map();
-    const groups = getContiguousFrameGroups(indices);
-    groups.forEach((group) => {
-      const n = group.length;
-      if (n === 0) return;
-      if (n === 1) {
-        weightMap.set(group[0], 1);
-        return;
-      }
-
-      const start = group[0];
-      const end = group[n - 1];
-      const leftBoundary = start > 0;
-      const rightBoundary = end < totalFrames - 1;
-      const localEdge = Math.max(1, Math.min(edgeSpan, Math.floor(n / 2)));
-
-      for (let pos = 0; pos < n; pos++) {
-        const frameIdx = group[pos];
-        let weight = 1;
-
-        if (leftBoundary && pos < localEdge) {
-          const t = (pos + 1) / (localEdge + 1);
-          weight *= minBoundaryWeight + (1 - minBoundaryWeight) * smoothstep(t);
-        }
-
-        if (rightBoundary && (n - 1 - pos) < localEdge) {
-          const t = (n - pos) / (localEdge + 1);
-          weight *= minBoundaryWeight + (1 - minBoundaryWeight) * smoothstep(t);
-        }
-
-        weightMap.set(frameIdx, clampScalar(weight, minBoundaryWeight, 1));
-      }
-    });
-    return weightMap;
-  };
-
   const smoothJointTrajectories = (frameIndices, jointIndices, strength = 0.2) => {
     const alpha = clampScalar(strength, 0, 0.49);
     if (alpha <= 0) return;
@@ -1566,18 +1316,6 @@ const imageRes = await fetch(`${API}/frames/${frameImageName}`, {
         }
       });
     });
-  };
-
-  const computeTemporalGaussianWeights = (frameIndices, centerFrameIdx, sigma = 8, minWeight = 0.06) => {
-    const safeSigma = Math.max(1, sigma);
-    const weightMap = new Map();
-    frameIndices.forEach((frameIdx) => {
-      const d = frameIdx - centerFrameIdx;
-      const gaussian = Math.exp(-(d * d) / (2 * safeSigma * safeSigma));
-      const weight = minWeight + (1 - minWeight) * gaussian;
-      weightMap.set(frameIdx, clampScalar(weight, minWeight, 1));
-    });
-    return weightMap;
   };
 
   const computeJointInfluenceWeights = (sourceJointIdx, options = {}) => {
@@ -1843,11 +1581,37 @@ const imageRes = await fetch(`${API}/frames/${frameImageName}`, {
       const height = meshContainerRef.current.clientHeight;
 
       const camera = new THREE.PerspectiveCamera(60, width / height, 0.1, 1000);
-      const renderer = new THREE.WebGLRenderer({ antialias: true });
+      const renderer = meshRendererRef.current || new THREE.WebGLRenderer({ antialias: true });
       renderer.setSize(width, height);
       renderer.setClearColor(0x1a1a1a);
       meshContainerRef.current.appendChild(renderer.domElement);
       meshRendererRef.current = renderer;
+
+      let loadCancelled = false;
+      let animationId = null;
+      let cleanupMouseControls = null;
+      let overlayCanvas = null;
+
+      const cleanupMeshLoad = () => {
+        if (loadCancelled) return;
+        loadCancelled = true;
+        if (animationId) cancelAnimationFrame(animationId);
+        if (cleanupMouseControls) cleanupMouseControls();
+        if (overlayCanvas) overlayCanvas.remove();
+        scene.traverse((node) => {
+          if (node.geometry) node.geometry.dispose();
+          if (node.material) {
+            const materials = Array.isArray(node.material) ? node.material : [node.material];
+            materials.forEach((material) => material.dispose());
+          }
+        });
+        if (meshCameraRef.current === camera) meshCameraRef.current = null;
+        renderer.domElement.remove();
+      };
+
+      // Register cleanup before fetching/loading. Rapid frame changes can now
+      // cancel this load instead of leaking a renderer and animation loop.
+      meshCleanupRef.current = cleanupMeshLoad;
 
       scene.add(new THREE.AmbientLight(0xffffff, 1.5));
       const dir1 = new THREE.DirectionalLight(0xffffff, 1.2);
@@ -1862,22 +1626,30 @@ const imageRes = await fetch(`${API}/frames/${frameImageName}`, {
       let objectURL = sessionStorage.getItem(`glb_file_${person}_${currentFrameIndex}`);
 
       if (!objectURL) {
-        console.log(`📥 GLB file not cached, fetching from API...`);
-        const response = await fetch(`${API}/models/${person}/${filename}`, {
-          headers: {
-            'ngrok-skip-browser-warning': 'true'
-          }
-        });
-        const blob = await response.blob();
-        objectURL = URL.createObjectURL(blob);
+        // Cache miss: point the loader at the static example mesh instead of
+        // calling GET /models/{pid}/{filename} on the pose backend.
+        const clip = activeExampleRef.current;
+        if (!clip) return;
+        objectURL = exampleMeshUrl(clip, filename);
         sessionStorage.setItem(`glb_file_${person}_${currentFrameIndex}`, objectURL);
+
+        // console.log(`📥 GLB file not cached, fetching from API...`);
+        // const response = await fetch(`${API}/models/${person}/${filename}`, {
+        //   headers: { 'ngrok-skip-browser-warning': 'true' }
+        // });
+        // const blob = await response.blob();
+        // objectURL = URL.createObjectURL(blob);
+        // sessionStorage.setItem(`glb_file_${person}_${currentFrameIndex}`, objectURL);
       } else {
         console.log(`💾 Using cached GLB file`);
       }
 
+      if (loadCancelled) return;
+
       loader.load(
         objectURL,
         (gltf) => {
+          if (loadCancelled) return;
           const model = gltf.scene;
 
           model.traverse((node) => {
@@ -1912,7 +1684,7 @@ const imageRes = await fetch(`${API}/frames/${frameImageName}`, {
           scene.add(wrapper);
           meshWrapperRef.current = wrapper;
 
-          const cleanupMouseControls = setupMouseControls(renderer.domElement, true);
+          cleanupMouseControls = setupMouseControls(renderer.domElement, true);
 
           camera.near = size / 100;
           camera.far = size * 100;
@@ -1922,7 +1694,7 @@ const imageRes = await fetch(`${API}/frames/${frameImageName}`, {
           applySharedCameraZoom();
 
           // Create overlay canvas for joint annotations
-          const overlayCanvas = document.createElement('canvas');
+          overlayCanvas = document.createElement('canvas');
           overlayCanvas.width = width;
           overlayCanvas.height = height;
           overlayCanvas.style.position = 'absolute';
@@ -1952,638 +1724,631 @@ const imageRes = await fetch(`${API}/frames/${frameImageName}`, {
           const drawAnnotations = () => {
             overlayCtx.clearRect(0, 0, width, height);
 
-          // Helper to transform and project a joint
-          const transformAndProject = (jointIdx) => {
-            if (!joints[jointIdx]) return null;
-            const joint3D = new THREE.Vector3(
-              joints[jointIdx][0],
-              joints[jointIdx][1],
-              joints[jointIdx][2]
-            );
-            joint3D.sub(jointCenter);
-            joint3D.applyMatrix4(
-              new THREE.Matrix4().makeRotationX(135 * Math.PI / 180)
-            );
-            joint3D.multiplyScalar(1.3);
-            joint3D.applyMatrix4(
-              new THREE.Matrix4().makeRotationFromEuler(
-                new THREE.Euler(
-                  sharedRotationRef.current.x,
-                  sharedRotationRef.current.y,
-                  sharedRotationRef.current.z
+            // Helper to transform and project a joint
+            const transformAndProject = (jointIdx) => {
+              if (!joints[jointIdx]) return null;
+              const joint3D = new THREE.Vector3(
+                joints[jointIdx][0],
+                joints[jointIdx][1],
+                joints[jointIdx][2]
+              );
+              joint3D.sub(jointCenter);
+              joint3D.applyMatrix4(
+                new THREE.Matrix4().makeRotationX(135 * Math.PI / 180)
+              );
+              joint3D.multiplyScalar(1.3);
+              joint3D.applyMatrix4(
+                new THREE.Matrix4().makeRotationFromEuler(
+                  new THREE.Euler(
+                    sharedRotationRef.current.x,
+                    sharedRotationRef.current.y,
+                    sharedRotationRef.current.z
+                  )
                 )
-              )
-            );
-            const vector = joint3D.project(camera);
-            if (vector.z >= 1) return null;
-            return {
-              x: (vector.x * 0.5 + 0.5) * width,
-              y: (-vector.y * 0.5 + 0.5) * height,
-              z: vector.z
+              );
+              const vector = joint3D.project(camera);
+              if (vector.z >= 1) return null;
+              return {
+                x: (vector.x * 0.5 + 0.5) * width,
+                y: (-vector.y * 0.5 + 0.5) * height,
+                z: vector.z
+              };
             };
-          };
 
-          // Helper: transform and project an ARBITRARY 3D point (not necessarily a joint)
-          const transformAndProjectPoint = (point3D) => {
-            const v = point3D.clone();
-            v.sub(jointCenter);
-            v.applyMatrix4(
-              new THREE.Matrix4().makeRotationX(135 * Math.PI / 180)
-            );
-            v.multiplyScalar(1.3);
-            v.applyMatrix4(
-              new THREE.Matrix4().makeRotationFromEuler(
-                new THREE.Euler(
-                  sharedRotationRef.current.x,
-                  sharedRotationRef.current.y,
-                  sharedRotationRef.current.z
+            // Helper: transform and project an ARBITRARY 3D point (not necessarily a joint)
+            const transformAndProjectPoint = (point3D) => {
+              const v = point3D.clone();
+              v.sub(jointCenter);
+              v.applyMatrix4(
+                new THREE.Matrix4().makeRotationX(135 * Math.PI / 180)
+              );
+              v.multiplyScalar(1.3);
+              v.applyMatrix4(
+                new THREE.Matrix4().makeRotationFromEuler(
+                  new THREE.Euler(
+                    sharedRotationRef.current.x,
+                    sharedRotationRef.current.y,
+                    sharedRotationRef.current.z
+                  )
                 )
-              )
-            );
-            const projected = v.project(camera);
-            if (projected.z >= 1) return null;
-            return {
-              x: (projected.x * 0.5 + 0.5) * width,
-              y: (-projected.y * 0.5 + 0.5) * height,
-              z: projected.z
+              );
+              const projected = v.project(camera);
+              if (projected.z >= 1) return null;
+              return {
+                x: (projected.x * 0.5 + 0.5) * width,
+                y: (-projected.y * 0.5 + 0.5) * height,
+                z: projected.z
+              };
             };
-          };
 
-          // Helper to draw double-headed arrow line
-          const drawDoubleArrowLine = (p1, p2, label, value) => {
-            const dx = p2.x - p1.x;
-            const dy = p2.y - p1.y;
-            const dist = Math.sqrt(dx * dx + dy * dy);
-            const angle = Math.atan2(dy, dx);
+            // Helper to draw double-headed arrow line
+            const drawDoubleArrowLine = (p1, p2, label, value) => {
+              const dx = p2.x - p1.x;
+              const dy = p2.y - p1.y;
+              const dist = Math.sqrt(dx * dx + dy * dy);
+              const angle = Math.atan2(dy, dx);
 
-            // Draw line
-            overlayCtx.strokeStyle = ANNOTATION_PRIMARY_COLOR;
-            overlayCtx.lineWidth = 2;
-            overlayCtx.beginPath();
-            overlayCtx.moveTo(p1.x, p1.y);
-            overlayCtx.lineTo(p2.x, p2.y);
-            overlayCtx.stroke();
-
-            // Draw arrow heads
-            const arrowSize = 10;
-            for (let p of [p1, p2]) {
-              const direction = p === p1 ? angle + Math.PI : angle;
-              overlayCtx.fillStyle = ANNOTATION_PRIMARY_COLOR;
+              // Draw line
+              overlayCtx.strokeStyle = ANNOTATION_PRIMARY_COLOR;
+              overlayCtx.lineWidth = 2;
               overlayCtx.beginPath();
-              overlayCtx.moveTo(p.x, p.y);
-              overlayCtx.lineTo(
-                p.x + arrowSize * Math.cos(direction - Math.PI / 6),
-                p.y + arrowSize * Math.sin(direction - Math.PI / 6)
-              );
-              overlayCtx.lineTo(
-                p.x + arrowSize * Math.cos(direction + Math.PI / 6),
-                p.y + arrowSize * Math.sin(direction + Math.PI / 6)
-              );
-              overlayCtx.closePath();
-              overlayCtx.fill();
-            }
-
-            // Draw label below line
-            const midX = (p1.x + p2.x) / 2;
-            const midY = (p1.y + p2.y) / 2;
-            overlayCtx.fillStyle = ANNOTATION_PRIMARY_COLOR;
-            overlayCtx.font = 'bold 15px monospace';
-            overlayCtx.textAlign = 'center';
-            overlayCtx.fillText(`${value}`, midX, midY + 20);
-          };
-
-          // Helper to draw arc for angles
-          const drawAngleArc = (center, p1, p2, value) => {
-            const dx1 = p1.x - center.x;
-            const dy1 = p1.y - center.y;
-            const dx2 = p2.x - center.x;
-            const dy2 = p2.y - center.y;
-
-            const angle1 = Math.atan2(dy1, dx1);
-            const angle2 = Math.atan2(dy2, dx2);
-
-            const rawDelta = ((angle2 - angle1 + Math.PI * 3) % (Math.PI * 2)) - Math.PI;
-            const anticlockwise = rawDelta < 0;
-
-            const radius = 30;
-
-            overlayCtx.strokeStyle = ANNOTATION_SECONDARY_COLOR;
-            overlayCtx.lineWidth = 2;
-            overlayCtx.beginPath();
-            overlayCtx.arc(center.x, center.y, radius, angle1, angle2, anticlockwise);
-            overlayCtx.stroke();
-
-            // Draw arrow heads
-            const arrowSize = 8;
-            for (let angle of [angle1, angle2]) {
-              overlayCtx.fillStyle = ANNOTATION_SECONDARY_COLOR;
-              overlayCtx.beginPath();
-              const x = center.x + radius * Math.cos(angle);
-              const y = center.y + radius * Math.sin(angle);
-              const arrowAngle =
-                angle + (angle === angle1 ? Math.PI / 2 : -Math.PI / 2) * (anticlockwise ? 1 : -1);
-              overlayCtx.moveTo(x, y);
-              overlayCtx.lineTo(
-                x + arrowSize * Math.cos(arrowAngle - Math.PI / 6),
-                y + arrowSize * Math.sin(arrowAngle - Math.PI / 6)
-              );
-              overlayCtx.lineTo(
-                x + arrowSize * Math.cos(arrowAngle + Math.PI / 6),
-                y + arrowSize * Math.sin(arrowAngle + Math.PI / 6)
-              );
-              overlayCtx.closePath();
-              overlayCtx.fill();
-            }
-
-            // Draw angle value
-            let midAngle = (angle1 + angle2) / 2;
-            if (Math.abs(rawDelta) > Math.PI) {
-              midAngle += Math.PI;
-            }
-            const labelRadius = radius + 25;
-            overlayCtx.fillStyle = ANNOTATION_SECONDARY_COLOR;
-            overlayCtx.font = 'bold 15px monospace';
-            overlayCtx.textAlign = 'center';
-            overlayCtx.fillText(
-              `${value.toFixed(1)}°`,
-              center.x + labelRadius * Math.cos(midAngle),
-              center.y + labelRadius * Math.sin(midAngle)
-            );
-          };
-
-          // Helper: draw a dotted line between two screen points
-          const drawDottedLine = (p1, p2, color = ANNOTATION_PRIMARY_COLOR, lineWidth = 1.5) => {
-            overlayCtx.save();
-            overlayCtx.strokeStyle = color;
-            overlayCtx.lineWidth = lineWidth;
-            overlayCtx.setLineDash([6, 4]);
-            overlayCtx.beginPath();
-            overlayCtx.moveTo(p1.x, p1.y);
-            overlayCtx.lineTo(p2.x, p2.y);
-            overlayCtx.stroke();
-            overlayCtx.setLineDash([]);
-            overlayCtx.restore();
-          };
-
-          // Helper: draw a solid bone line between two screen points
-          const drawBoneLine = (p1, p2, color = ANNOTATION_BONE_COLOR, lineWidth = 3) => {
-            overlayCtx.save();
-            overlayCtx.strokeStyle = color;
-            overlayCtx.lineWidth = lineWidth;
-            overlayCtx.lineCap = 'round';
-            overlayCtx.beginPath();
-            overlayCtx.moveTo(p1.x, p1.y);
-            overlayCtx.lineTo(p2.x, p2.y);
-            overlayCtx.stroke();
-            overlayCtx.restore();
-          };
-
-          // Helper: draw a horizontal double-arrow measurement between two points,
-          // with a dashed vertical drop line from each point to the measurement line.
-          // Measurement bar is drawn at a fixed Y offset below the lower of the two points.
-          const drawHorizontalDistanceMeasurement = (pLeft, pRight, value, color = ANNOTATION_PRIMARY_COLOR) => {
-            const barY = Math.max(pLeft.y, pRight.y) + 28;
-
-            // Vertical drop lines (dotted)
-            overlayCtx.save();
-            overlayCtx.strokeStyle = color;
-            overlayCtx.lineWidth = 1;
-            overlayCtx.setLineDash([4, 3]);
-            overlayCtx.beginPath();
-            overlayCtx.moveTo(pLeft.x, pLeft.y);
-            overlayCtx.lineTo(pLeft.x, barY);
-            overlayCtx.stroke();
-            overlayCtx.beginPath();
-            overlayCtx.moveTo(pRight.x, pRight.y);
-            overlayCtx.lineTo(pRight.x, barY);
-            overlayCtx.stroke();
-            overlayCtx.setLineDash([]);
-            overlayCtx.restore();
-
-            // Horizontal measurement bar with arrows
-            overlayCtx.save();
-            overlayCtx.strokeStyle = color;
-            overlayCtx.lineWidth = 2;
-            overlayCtx.beginPath();
-            overlayCtx.moveTo(pLeft.x, barY);
-            overlayCtx.lineTo(pRight.x, barY);
-            overlayCtx.stroke();
-
-            // Arrow heads at each end
-            const arrowSize = 8;
-            // Left arrow (pointing left)
-            overlayCtx.fillStyle = color;
-            overlayCtx.beginPath();
-            overlayCtx.moveTo(pLeft.x, barY);
-            overlayCtx.lineTo(pLeft.x + arrowSize, barY - arrowSize * 0.5);
-            overlayCtx.lineTo(pLeft.x + arrowSize, barY + arrowSize * 0.5);
-            overlayCtx.closePath();
-            overlayCtx.fill();
-            // Right arrow (pointing right)
-            overlayCtx.beginPath();
-            overlayCtx.moveTo(pRight.x, barY);
-            overlayCtx.lineTo(pRight.x - arrowSize, barY - arrowSize * 0.5);
-            overlayCtx.lineTo(pRight.x - arrowSize, barY + arrowSize * 0.5);
-            overlayCtx.closePath();
-            overlayCtx.fill();
-            overlayCtx.restore();
-
-            // Label centered on the bar
-            overlayCtx.save();
-            overlayCtx.fillStyle = color;
-            overlayCtx.font = 'bold 14px monospace';
-            overlayCtx.textAlign = 'center';
-            overlayCtx.fillText(value, (pLeft.x + pRight.x) / 2, barY - 6);
-            overlayCtx.restore();
-          };
-
-          // ============================================================
-          // METRIC-SPECIFIC VISUALIZATIONS (Lower Body)
-          // ============================================================
-          const activeMetric = selectedMetricRef.current;
-
-          if (activeMetric && lowerBodyMetrics && metricAnnotationVisibleRef.current
-) {
-            if (selectedMetric === 'stanceWidth') {
-              const p1 = transformAndProject(majorKeypoints.L_Ankle);
-              const p2 = transformAndProject(majorKeypoints.R_Ankle);
-              if (p1 && p2) {
-                drawDoubleArrowLine(p1, p2, 'Stance Width', lowerBodyMetrics.stanceWidth.toFixed(2) + ' m');
-              }
-            } else if (selectedMetric === 'strideLength') {
-              const pelvisProj = transformAndProject(majorKeypoints.Pelvis);
-              const lToe = transformAndProject(majorKeypoints.L_Foot);
-              if (pelvisProj && lToe) {
-                pelvisProj.y = lToe.y;
-                drawDoubleArrowLine(pelvisProj, lToe, 'Stride Length', lowerBodyMetrics.strideLength.toFixed(2) + ' m');
-              }
-            } else if (selectedMetric === 'frontKneeAngle') {
-              const hip = transformAndProject(majorKeypoints.L_Hip);
-              const knee = transformAndProject(majorKeypoints.L_Knee);
-              const ankle = transformAndProject(majorKeypoints.L_Ankle);
-              if (hip && knee && ankle) {
-                drawAngleArc(knee, hip, ankle, lowerBodyMetrics.frontKneeAngle);
-              }
-
-            } else if (selectedMetric === 'frontFootOrientation') {
-              // --- FRONT FOOT ORIENTATION ---
-              // Draw the projection of foot-ankle bone on ground plane (XZ plane),
-              // a reference line parallel to ground along pitch direction (Z-axis),
-              // then an angle arc between them labelled with the metric value.
-              const ankleIdx = majorKeypoints.L_Ankle;
-              const footIdx  = majorKeypoints.L_Foot;
-
-              const pAnkle = transformAndProject(ankleIdx);
-              const pFoot  = transformAndProject(footIdx);
-
-              if (pAnkle && pFoot && joints[ankleIdx] && joints[footIdx]) {
-                // 1. Draw the ankle→foot bone
-                drawBoneLine(pAnkle, pFoot, ANNOTATION_BONE_COLOR, 3);
-
-                // 2. Project foot-ankle vector onto ground plane (XZ plane)
-                const anklePos = new THREE.Vector3(
-                  joints[ankleIdx][0],
-                  joints[ankleIdx][1],
-                  joints[ankleIdx][2]
-                );
-                const footPos = new THREE.Vector3(
-                  joints[footIdx][0],
-                  joints[footIdx][1],
-                  joints[footIdx][2]
-                );
-                
-                // Foot vector projected on ground plane (Y = 0)
-                const footVectorProjected = new THREE.Vector3(
-                  footPos.x - anklePos.x,
-                  0,
-                  footPos.z - anklePos.z
-                );
-                const projectedLen = footVectorProjected.length();
-                
-                // Reference direction: axis-aligned based on camera view + handedness.
-                const handednessNormalized =
-                  typeof handedness === "string" ? handedness.trim().toLowerCase() : "";
-                const isLeftHandedRef = handednessNormalized === "left";
-                let refDir = new THREE.Vector3(0, 0, -1);
-                if (!isFrontView) {
-                  refDir = new THREE.Vector3(isLeftHandedRef ? -1 : 1, 0, 0);
-                }
-                const refPoint3D = anklePos.clone().add(refDir.multiplyScalar(2 * projectedLen));
-
-                const pRef = transformAndProjectPoint(refPoint3D);
-
-                if (pRef) {
-                  // 3. Dotted reference line from ankle to the projected reference point
-                  drawDottedLine(pAnkle, pRef, ANNOTATION_PRIMARY_COLOR, 1.5);
-
-                  // 4. Angle arc between reference line and foot bone, centred on ankle
-                  drawAngleArc(pAnkle, pFoot, pRef, lowerBodyMetrics.frontFootOrientation);
-                }
-              }
-            }
-          }
-
-          // ============================================================
-          // METRIC-SPECIFIC VISUALIZATIONS (Custom Metrics)
-          // ============================================================
-          if (activeMetric && metricAnnotationVisibleRef.current) {
-            const activeCustomMetric = getCustomMetricByKey(activeMetric);
-            if (activeCustomMetric && joints) {
-              const selectedPoints = Array.isArray(activeCustomMetric.selectedPoints)
-                ? activeCustomMetric.selectedPoints
-                : [];
-              const customValue = computeCustomMetricValue(activeCustomMetric, joints);
-
-              if (activeCustomMetric.type === "angle" && selectedPoints.length >= 3 && Number.isFinite(customValue)) {
-                const [p1Idx, p2Idx, p3Idx] = selectedPoints;
-                const p1 = transformAndProject(p1Idx);
-                const p2 = transformAndProject(p2Idx);
-                const p3 = transformAndProject(p3Idx);
-                if (p1 && p2 && p3) {
-                  drawAngleArc(p2, p1, p3, customValue);
-                }
-              } else if (activeCustomMetric.type === "distance" && selectedPoints.length >= 2 && Number.isFinite(customValue)) {
-                const [p1Idx, p2Idx] = selectedPoints;
-                const p1 = transformAndProject(p1Idx);
-                const p2 = transformAndProject(p2Idx);
-                if (p1 && p2) {
-                  drawDoubleArrowLine(
-                    p1,
-                    p2,
-                    activeCustomMetric.label || "Custom Metric",
-                    `${customValue.toFixed(2)} m`
-                  );
-                }
-              }
-            }
-          }
-
-          // ============================================================
-          // METRIC-SPECIFIC VISUALIZATIONS (Upper Body)
-          // ============================================================
-          if (selectedMetric && upperBodyMetrics && metricAnnotationVisibleRef.current
-) {
-            const lShoulder = majorKeypoints.L_Shoulder;
-            const lElbow   = majorKeypoints.L_Elbow;
-            const lWrist   = majorKeypoints.L_Wrist;
-            const rShoulder = majorKeypoints.R_Shoulder;
-            const rElbow   = majorKeypoints.R_Elbow;
-
-            if (selectedMetric === 'frontElbowAngle') {
-              const shoulder = transformAndProject(lShoulder);
-              const elbow    = transformAndProject(lElbow);
-              const wrist    = transformAndProject(lWrist);
-              if (shoulder && elbow && wrist) {
-                drawAngleArc(elbow, shoulder, wrist, upperBodyMetrics.frontElbowAngle);
-              }
-
-            } else if (selectedMetric === 'trunkInclination') {
-              // --- TRUNK INCLINATION ---
-              // Draw pelvis→neck bone (solid), a vertical dotted reference line
-              // dropping down from the pelvis, then an angle arc between the
-              // vertical reference and the trunk bone.
-              const pelvisIdx = majorKeypoints.Spine3;
-              const neckIdx   = majorKeypoints.Neck;
-
-              const pPelvis = transformAndProject(pelvisIdx);
-              const pNeck   = transformAndProject(neckIdx);
-
-              if (pPelvis && pNeck && joints[pelvisIdx]) {
-                // 1. Draw trunk bone
-                drawBoneLine(pPelvis, pNeck, ANNOTATION_BONE_COLOR, 3);
-
-                // 2. Build a reference point directly below the pelvis in 3D (−Y = down)
-                //    using the same segment length as pelvis→neck for visual consistency.
-                const pelvisPos = new THREE.Vector3(
-                  joints[pelvisIdx][0],
-                  joints[pelvisIdx][1],
-                  joints[pelvisIdx][2]
-                );
-                const neckPos = new THREE.Vector3(
-                  joints[neckIdx][0],
-                  joints[neckIdx][1],
-                  joints[neckIdx][2]
-                );
-                const trunkLen = pelvisPos.distanceTo(neckPos);
-                // −Y is downward in the joint coordinate system
-                const refPoint3D = pelvisPos.clone().add(new THREE.Vector3(0, -5*trunkLen, 0));
-
-                const pRef = transformAndProjectPoint(refPoint3D);
-
-                if (pRef) {
-                  // 3. Dotted vertical reference line
-                  drawDottedLine(pPelvis, pRef, ANNOTATION_PRIMARY_COLOR, 1.5);
-
-                  // 4. Angle arc: vertex at pelvis, arms toward neck and the vertical ref
-                  drawAngleArc(pPelvis, pNeck, pRef, upperBodyMetrics.trunkInclination);
-                }
-              }
-
-            } else if (selectedMetric === 'shoulderRotation') {
-              // --- SHOULDER ROTATION ---
-              // Project shoulder-elbow lines onto ground plane (XZ plane)
-              // Extend projected lines backward and show angle on ground plane
-
-              // const pLSh = transformAndProject(lShoulder);
-              // const pRSh = transformAndProject(rShoulder);
-
-              // if (pLSh && pRSh &&
-              //     joints[lShoulder] && joints[lElbow] &&
-              //     joints[rShoulder] && joints[rElbow]) {
-
-              //   // Project shoulder and elbow onto ground plane (Y = 0)
-              //   const lShProj = new THREE.Vector3(joints[lShoulder][0], 0, joints[lShoulder][2]);
-              //   const lElProj = new THREE.Vector3(joints[lElbow][0], 0, joints[lElbow][2]);
-              //   const rShProj = new THREE.Vector3(joints[rShoulder][0], 0, joints[rShoulder][2]);
-              //   const rElProj = new THREE.Vector3(joints[rElbow][0], 0, joints[rElbow][2]);
-
-              //   // Extend projected lines backward past shoulder
-              //   const lExtTipProj = lShProj.clone().multiplyScalar(2).sub(lElProj);
-              //   const rExtTipProj = rShProj.clone().multiplyScalar(2).sub(rElProj);
-
-              //   // Transform and project ground-plane points for visualization
-              //   const pLShProj = transformAndProjectPoint(lShProj);
-              //   const pRShProj = transformAndProjectPoint(rShProj);
-              //   const pLExtProj = transformAndProjectPoint(lExtTipProj);
-              //   const pRExtProj = transformAndProjectPoint(rExtTipProj);
-
-              //   if (pLShProj && pLExtProj && pRShProj && pRExtProj) {
-              //     // Draw vertical dotted lines from shoulders to their ground projections
-              //     const pLEl = transformAndProject(lElbow);
-              //     const pREl = transformAndProject(rElbow);
-              //     if (pLEl) drawDottedLine(pLSh, pLShProj, '#888888', 1);
-              //     if (pREl) drawDottedLine(pRSh, pRShProj, '#888888', 1);
-
-              //     // Draw projected extension lines (dotted)
-              //     drawDottedLine(pLShProj, pLExtProj, '#1aff8c', 1.5);
-              //     drawDottedLine(pRShProj, pRExtProj, '#1aff8c', 1.5);
-
-              //     // Draw closing line between extended tips (solid)
-              //     drawBoneLine(pLExtProj, pRExtProj, '#1aff8c', 1.5);
-
-              //     // Show angle arc at midpoint on ground plane
-              //     const midExt = {
-              //       x: (pLExtProj.x + pRExtProj.x) / 2,
-              //       y: (pLExtProj.y + pRExtProj.y) / 2
-              //     };
-              //     drawAngleArc(midExt, pLExtProj, pRExtProj, upperBodyMetrics.shoulderRotation);
-              //   }
-              // }
-
-            } else if (selectedMetric === 'hipRotation') {
-              // --- HIP ROTATION ---
-              // Project hip-knee lines onto ground plane (XZ plane)
-              // Extend projected lines backward and show angle on ground plane
-
-              // const lHipIdx  = 1;
-              // const lKneeIdx = 2;
-              // const rHipIdx  = 17;
-              // const rKneeIdx = 18;
-
-              // const pLHip  = transformAndProject(lHipIdx);
-              // const pRHip  = transformAndProject(rHipIdx);
-
-              // if (pLHip && pRHip &&
-              //     joints[lHipIdx] && joints[lKneeIdx] &&
-              //     joints[rHipIdx] && joints[rKneeIdx]) {
-
-              //   // Project hip and knee onto ground plane (Y = 0)
-              //   const lHipProj  = new THREE.Vector3(joints[lHipIdx][0], 0, joints[lHipIdx][2]);
-              //   const lKneeProj = new THREE.Vector3(joints[lKneeIdx][0], 0, joints[lKneeIdx][2]);
-              //   const rHipProj  = new THREE.Vector3(joints[rHipIdx][0], 0, joints[rHipIdx][2]);
-              //   const rKneeProj = new THREE.Vector3(joints[rKneeIdx][0], 0, joints[rKneeIdx][2]);
-
-              //   // Extend projected lines backward past hip
-              //   const lExtTipProj = lHipProj.clone().multiplyScalar(2).sub(lKneeProj);
-              //   const rExtTipProj = rHipProj.clone().multiplyScalar(2).sub(rKneeProj);
-
-              //   // Transform and project ground-plane points for visualization
-              //   const pLHipProj = transformAndProjectPoint(lHipProj);
-              //   const pRHipProj = transformAndProjectPoint(rHipProj);
-              //   const pLExtProj = transformAndProjectPoint(lExtTipProj);
-              //   const pRExtProj = transformAndProjectPoint(rExtTipProj);
-
-              //   if (pLHipProj && pLExtProj && pRHipProj && pRExtProj) {
-              //     // Draw vertical dotted lines from hips to their ground projections
-              //     const pLKnee = transformAndProject(lKneeIdx);
-              //     const pRKnee = transformAndProject(rKneeIdx);
-              //     if (pLKnee) drawDottedLine(pLHip, pLHipProj, '#888888', 1);
-              //     if (pRKnee) drawDottedLine(pRHip, pRHipProj, '#888888', 1);
-
-              //     // Draw projected extension lines (dotted)
-              //     drawDottedLine(pLHipProj, pLExtProj, '#1aff8c', 1.5);
-              //     drawDottedLine(pRHipProj, pRExtProj, '#1aff8c', 1.5);
-
-              //     // Draw closing line between extended tips (solid)
-              //     drawBoneLine(pLExtProj, pRExtProj, '#1aff8c', 1.5);
-
-              //     // Show angle arc at midpoint on ground plane
-              //     const midExt = {
-              //       x: (pLExtProj.x + pRExtProj.x) / 2,
-              //       y: (pLExtProj.y + pRExtProj.y) / 2
-              //     };
-              //     drawAngleArc(midExt, pLExtProj, pRExtProj, upperBodyMetrics.hipRotation);
-              //   }
-              // }
-
-            } else if (selectedMetric === 'headPosition') {
-              // --- HEAD POSITION ---
-              // Draw a vertical dotted line from the pelvis upward (same length as
-              // pelvis→head distance) to establish a vertical reference.
-              // Then show the horizontal distance from that vertical line to the
-              // head keypoint (J125) using a measurement bar.
-              const pelvisIdx = 0;
-              const headIdx   = 125;
-
-              const pPelvis = transformAndProject(pelvisIdx);
-              const pHead   = transformAndProject(headIdx);
-
-              if (pPelvis && pHead && joints[pelvisIdx] && joints[headIdx]) {
-                const pelvisPos = new THREE.Vector3(
-                  joints[pelvisIdx][0],
-                  joints[pelvisIdx][1],
-                  joints[pelvisIdx][2]
-                );
-                const headPos = new THREE.Vector3(
-                  joints[headIdx][0],
-                  joints[headIdx][1],
-                  joints[headIdx][2]
-                );
-
-                // Vertical reference point: same Y as head, but X/Z same as pelvis
-                // This gives us the point directly above pelvis at head height.
-                const vertRefPoint3D = new THREE.Vector3(
-                  pelvisPos.x,
-                  headPos.y,   // same height as head
-                  pelvisPos.z
-                );
-
-                const pVertRef = transformAndProjectPoint(vertRefPoint3D);
-
-                if (pVertRef) {
-                  // 1. Draw vertical dotted line from pelvis up to the vertical reference point
-                  drawDottedLine(pPelvis, pVertRef, ANNOTATION_PRIMARY_COLOR, 1.5);
-
-                  // 2. Determine left/right for the horizontal measurement
-                  const leftPt  = pVertRef.x <= pHead.x ? pVertRef : pHead;
-                  const rightPt = pVertRef.x <= pHead.x ? pHead   : pVertRef;
-
-                  // 3. Draw the horizontal distance measurement bar
-                  drawHorizontalDistanceMeasurement(leftPt, rightPt, upperBodyMetrics.headPosition.toFixed(2) + ' m');
-                }
-              }
-            }
-          }
-
-          // Draw joint highlights
-          if (joints && highlightedJoints.length > 0) {
-            highlightedJointsRef.current.forEach((jointIdx) => {
-              const pt = transformAndProject(jointIdx);
-              if (pt) {
-                const radius = 8;
-                overlayCtx.strokeStyle = KEYPOINT_HIGHLIGHT_COLOR;
-                overlayCtx.lineWidth = 2;
+              overlayCtx.moveTo(p1.x, p1.y);
+              overlayCtx.lineTo(p2.x, p2.y);
+              overlayCtx.stroke();
+
+              // Draw arrow heads
+              const arrowSize = 10;
+              for (let p of [p1, p2]) {
+                const direction = p === p1 ? angle + Math.PI : angle;
+                overlayCtx.fillStyle = ANNOTATION_PRIMARY_COLOR;
                 overlayCtx.beginPath();
-                overlayCtx.arc(pt.x, pt.y, radius, 0, 2 * Math.PI);
-                overlayCtx.stroke();
-
-                overlayCtx.fillStyle = KEYPOINT_HIGHLIGHT_COLOR;
-                overlayCtx.beginPath();
-                overlayCtx.arc(pt.x, pt.y, 2.5, 0, 2 * Math.PI);
+                overlayCtx.moveTo(p.x, p.y);
+                overlayCtx.lineTo(
+                  p.x + arrowSize * Math.cos(direction - Math.PI / 6),
+                  p.y + arrowSize * Math.sin(direction - Math.PI / 6)
+                );
+                overlayCtx.lineTo(
+                  p.x + arrowSize * Math.cos(direction + Math.PI / 6),
+                  p.y + arrowSize * Math.sin(direction + Math.PI / 6)
+                );
+                overlayCtx.closePath();
                 overlayCtx.fill();
               }
-            });
-          }
-        };
 
-          let animationId;
+              // Draw label below line
+              const midX = (p1.x + p2.x) / 2;
+              const midY = (p1.y + p2.y) / 2;
+              overlayCtx.fillStyle = ANNOTATION_PRIMARY_COLOR;
+              overlayCtx.font = 'bold 15px monospace';
+              overlayCtx.textAlign = 'center';
+              overlayCtx.fillText(`${value}`, midX, midY + 20);
+            };
+
+            // Helper to draw arc for angles
+            const drawAngleArc = (center, p1, p2, value) => {
+              const dx1 = p1.x - center.x;
+              const dy1 = p1.y - center.y;
+              const dx2 = p2.x - center.x;
+              const dy2 = p2.y - center.y;
+
+              const angle1 = Math.atan2(dy1, dx1);
+              const angle2 = Math.atan2(dy2, dx2);
+
+              const rawDelta = ((angle2 - angle1 + Math.PI * 3) % (Math.PI * 2)) - Math.PI;
+              const anticlockwise = rawDelta < 0;
+
+              const radius = 30;
+
+              overlayCtx.strokeStyle = ANNOTATION_SECONDARY_COLOR;
+              overlayCtx.lineWidth = 2;
+              overlayCtx.beginPath();
+              overlayCtx.arc(center.x, center.y, radius, angle1, angle2, anticlockwise);
+              overlayCtx.stroke();
+
+              // Draw arrow heads
+              const arrowSize = 8;
+              for (let angle of [angle1, angle2]) {
+                overlayCtx.fillStyle = ANNOTATION_SECONDARY_COLOR;
+                overlayCtx.beginPath();
+                const x = center.x + radius * Math.cos(angle);
+                const y = center.y + radius * Math.sin(angle);
+                const arrowAngle =
+                  angle + (angle === angle1 ? Math.PI / 2 : -Math.PI / 2) * (anticlockwise ? 1 : -1);
+                overlayCtx.moveTo(x, y);
+                overlayCtx.lineTo(
+                  x + arrowSize * Math.cos(arrowAngle - Math.PI / 6),
+                  y + arrowSize * Math.sin(arrowAngle - Math.PI / 6)
+                );
+                overlayCtx.lineTo(
+                  x + arrowSize * Math.cos(arrowAngle + Math.PI / 6),
+                  y + arrowSize * Math.sin(arrowAngle + Math.PI / 6)
+                );
+                overlayCtx.closePath();
+                overlayCtx.fill();
+              }
+
+              // Draw angle value
+              let midAngle = (angle1 + angle2) / 2;
+              if (Math.abs(rawDelta) > Math.PI) {
+                midAngle += Math.PI;
+              }
+              const labelRadius = radius + 25;
+              overlayCtx.fillStyle = ANNOTATION_SECONDARY_COLOR;
+              overlayCtx.font = 'bold 15px monospace';
+              overlayCtx.textAlign = 'center';
+              overlayCtx.fillText(
+                `${value.toFixed(1)}°`,
+                center.x + labelRadius * Math.cos(midAngle),
+                center.y + labelRadius * Math.sin(midAngle)
+              );
+            };
+
+            // Helper: draw a dotted line between two screen points
+            const drawDottedLine = (p1, p2, color = ANNOTATION_PRIMARY_COLOR, lineWidth = 1.5) => {
+              overlayCtx.save();
+              overlayCtx.strokeStyle = color;
+              overlayCtx.lineWidth = lineWidth;
+              overlayCtx.setLineDash([6, 4]);
+              overlayCtx.beginPath();
+              overlayCtx.moveTo(p1.x, p1.y);
+              overlayCtx.lineTo(p2.x, p2.y);
+              overlayCtx.stroke();
+              overlayCtx.setLineDash([]);
+              overlayCtx.restore();
+            };
+
+            // Helper: draw a solid bone line between two screen points
+            const drawBoneLine = (p1, p2, color = ANNOTATION_BONE_COLOR, lineWidth = 3) => {
+              overlayCtx.save();
+              overlayCtx.strokeStyle = color;
+              overlayCtx.lineWidth = lineWidth;
+              overlayCtx.lineCap = 'round';
+              overlayCtx.beginPath();
+              overlayCtx.moveTo(p1.x, p1.y);
+              overlayCtx.lineTo(p2.x, p2.y);
+              overlayCtx.stroke();
+              overlayCtx.restore();
+            };
+
+            // Helper: draw a horizontal double-arrow measurement between two points,
+            // with a dashed vertical drop line from each point to the measurement line.
+            // Measurement bar is drawn at a fixed Y offset below the lower of the two points.
+            const drawHorizontalDistanceMeasurement = (pLeft, pRight, value, color = ANNOTATION_PRIMARY_COLOR) => {
+              const barY = Math.max(pLeft.y, pRight.y) + 28;
+
+              // Vertical drop lines (dotted)
+              overlayCtx.save();
+              overlayCtx.strokeStyle = color;
+              overlayCtx.lineWidth = 1;
+              overlayCtx.setLineDash([4, 3]);
+              overlayCtx.beginPath();
+              overlayCtx.moveTo(pLeft.x, pLeft.y);
+              overlayCtx.lineTo(pLeft.x, barY);
+              overlayCtx.stroke();
+              overlayCtx.beginPath();
+              overlayCtx.moveTo(pRight.x, pRight.y);
+              overlayCtx.lineTo(pRight.x, barY);
+              overlayCtx.stroke();
+              overlayCtx.setLineDash([]);
+              overlayCtx.restore();
+
+              // Horizontal measurement bar with arrows
+              overlayCtx.save();
+              overlayCtx.strokeStyle = color;
+              overlayCtx.lineWidth = 2;
+              overlayCtx.beginPath();
+              overlayCtx.moveTo(pLeft.x, barY);
+              overlayCtx.lineTo(pRight.x, barY);
+              overlayCtx.stroke();
+
+              // Arrow heads at each end
+              const arrowSize = 8;
+              // Left arrow (pointing left)
+              overlayCtx.fillStyle = color;
+              overlayCtx.beginPath();
+              overlayCtx.moveTo(pLeft.x, barY);
+              overlayCtx.lineTo(pLeft.x + arrowSize, barY - arrowSize * 0.5);
+              overlayCtx.lineTo(pLeft.x + arrowSize, barY + arrowSize * 0.5);
+              overlayCtx.closePath();
+              overlayCtx.fill();
+              // Right arrow (pointing right)
+              overlayCtx.beginPath();
+              overlayCtx.moveTo(pRight.x, barY);
+              overlayCtx.lineTo(pRight.x - arrowSize, barY - arrowSize * 0.5);
+              overlayCtx.lineTo(pRight.x - arrowSize, barY + arrowSize * 0.5);
+              overlayCtx.closePath();
+              overlayCtx.fill();
+              overlayCtx.restore();
+
+              // Label centered on the bar
+              overlayCtx.save();
+              overlayCtx.fillStyle = color;
+              overlayCtx.font = 'bold 14px monospace';
+              overlayCtx.textAlign = 'center';
+              overlayCtx.fillText(value, (pLeft.x + pRight.x) / 2, barY - 6);
+              overlayCtx.restore();
+            };
+
+            // ============================================================
+            // METRIC-SPECIFIC VISUALIZATIONS (Lower Body)
+            // ============================================================
+            const activeMetric = selectedMetricRef.current;
+
+            if (activeMetric && lowerBodyMetrics && metricAnnotationVisibleRef.current
+            ) {
+              if (selectedMetric === 'stanceWidth') {
+                const p1 = transformAndProject(majorKeypoints.L_Ankle);
+                const p2 = transformAndProject(majorKeypoints.R_Ankle);
+                if (p1 && p2) {
+                  drawDoubleArrowLine(p1, p2, 'Stance Width', lowerBodyMetrics.stanceWidth.toFixed(2) + ' m');
+                }
+              } else if (selectedMetric === 'strideLength') {
+                const pelvisProj = transformAndProject(majorKeypoints.Pelvis);
+                const lToe = transformAndProject(majorKeypoints.L_Foot);
+                if (pelvisProj && lToe) {
+                  pelvisProj.y = lToe.y;
+                  drawDoubleArrowLine(pelvisProj, lToe, 'Stride Length', lowerBodyMetrics.strideLength.toFixed(2) + ' m');
+                }
+              } else if (selectedMetric === 'frontKneeAngle') {
+                const hip = transformAndProject(majorKeypoints.L_Hip);
+                const knee = transformAndProject(majorKeypoints.L_Knee);
+                const ankle = transformAndProject(majorKeypoints.L_Ankle);
+                if (hip && knee && ankle) {
+                  drawAngleArc(knee, hip, ankle, lowerBodyMetrics.frontKneeAngle);
+                }
+
+              } else if (selectedMetric === 'frontFootOrientation') {
+                // --- FRONT FOOT ORIENTATION ---
+                // Draw the projection of foot-ankle bone on ground plane (XZ plane),
+                // a reference line parallel to ground along pitch direction (Z-axis),
+                // then an angle arc between them labelled with the metric value.
+                const ankleIdx = majorKeypoints.L_Ankle;
+                const footIdx = majorKeypoints.L_Foot;
+
+                const pAnkle = transformAndProject(ankleIdx);
+                const pFoot = transformAndProject(footIdx);
+
+                if (pAnkle && pFoot && joints[ankleIdx] && joints[footIdx]) {
+                  // 1. Draw the ankle→foot bone
+                  drawBoneLine(pAnkle, pFoot, ANNOTATION_BONE_COLOR, 3);
+
+                  // 2. Project foot-ankle vector onto ground plane (XZ plane)
+                  const anklePos = new THREE.Vector3(
+                    joints[ankleIdx][0],
+                    joints[ankleIdx][1],
+                    joints[ankleIdx][2]
+                  );
+                  const footPos = new THREE.Vector3(
+                    joints[footIdx][0],
+                    joints[footIdx][1],
+                    joints[footIdx][2]
+                  );
+
+                  // Foot vector projected on ground plane (Y = 0)
+                  const footVectorProjected = new THREE.Vector3(
+                    footPos.x - anklePos.x,
+                    0,
+                    footPos.z - anklePos.z
+                  );
+                  const projectedLen = footVectorProjected.length();
+
+                  // Reference direction: axis-aligned based on camera view + handedness.
+                  const handednessNormalized =
+                    typeof handedness === "string" ? handedness.trim().toLowerCase() : "";
+                  const isLeftHandedRef = handednessNormalized === "left";
+                  let refDir = new THREE.Vector3(0, 0, -1);
+                  if (!isFrontView) {
+                    refDir = new THREE.Vector3(isLeftHandedRef ? -1 : 1, 0, 0);
+                  }
+                  const refPoint3D = anklePos.clone().add(refDir.multiplyScalar(2 * projectedLen));
+
+                  const pRef = transformAndProjectPoint(refPoint3D);
+
+                  if (pRef) {
+                    // 3. Dotted reference line from ankle to the projected reference point
+                    drawDottedLine(pAnkle, pRef, ANNOTATION_PRIMARY_COLOR, 1.5);
+
+                    // 4. Angle arc between reference line and foot bone, centred on ankle
+                    drawAngleArc(pAnkle, pFoot, pRef, lowerBodyMetrics.frontFootOrientation);
+                  }
+                }
+              }
+            }
+
+            // ============================================================
+            // METRIC-SPECIFIC VISUALIZATIONS (Custom Metrics)
+            // ============================================================
+            if (activeMetric && metricAnnotationVisibleRef.current) {
+              const activeCustomMetric = getCustomMetricByKey(activeMetric);
+              if (activeCustomMetric && joints) {
+                const selectedPoints = Array.isArray(activeCustomMetric.selectedPoints)
+                  ? activeCustomMetric.selectedPoints
+                  : [];
+                const customValue = computeCustomMetricValue(activeCustomMetric, joints);
+
+                if (activeCustomMetric.type === "angle" && selectedPoints.length >= 3 && Number.isFinite(customValue)) {
+                  const [p1Idx, p2Idx, p3Idx] = selectedPoints;
+                  const p1 = transformAndProject(p1Idx);
+                  const p2 = transformAndProject(p2Idx);
+                  const p3 = transformAndProject(p3Idx);
+                  if (p1 && p2 && p3) {
+                    drawAngleArc(p2, p1, p3, customValue);
+                  }
+                } else if (activeCustomMetric.type === "distance" && selectedPoints.length >= 2 && Number.isFinite(customValue)) {
+                  const [p1Idx, p2Idx] = selectedPoints;
+                  const p1 = transformAndProject(p1Idx);
+                  const p2 = transformAndProject(p2Idx);
+                  if (p1 && p2) {
+                    drawDoubleArrowLine(
+                      p1,
+                      p2,
+                      activeCustomMetric.label || "Custom Metric",
+                      `${customValue.toFixed(2)} m`
+                    );
+                  }
+                }
+              }
+            }
+
+            // ============================================================
+            // METRIC-SPECIFIC VISUALIZATIONS (Upper Body)
+            // ============================================================
+            if (selectedMetric && upperBodyMetrics && metricAnnotationVisibleRef.current
+            ) {
+              const lShoulder = majorKeypoints.L_Shoulder;
+              const lElbow = majorKeypoints.L_Elbow;
+              const lWrist = majorKeypoints.L_Wrist;
+              const rShoulder = majorKeypoints.R_Shoulder;
+              const rElbow = majorKeypoints.R_Elbow;
+
+              if (selectedMetric === 'frontElbowAngle') {
+                const shoulder = transformAndProject(lShoulder);
+                const elbow = transformAndProject(lElbow);
+                const wrist = transformAndProject(lWrist);
+                if (shoulder && elbow && wrist) {
+                  drawAngleArc(elbow, shoulder, wrist, upperBodyMetrics.frontElbowAngle);
+                }
+
+              } else if (selectedMetric === 'trunkInclination') {
+                // --- TRUNK INCLINATION ---
+                // Draw pelvis→neck bone (solid), a vertical dotted reference line
+                // dropping down from the pelvis, then an angle arc between the
+                // vertical reference and the trunk bone.
+                const pelvisIdx = majorKeypoints.Spine3;
+                const neckIdx = majorKeypoints.Neck;
+
+                const pPelvis = transformAndProject(pelvisIdx);
+                const pNeck = transformAndProject(neckIdx);
+
+                if (pPelvis && pNeck && joints[pelvisIdx]) {
+                  // 1. Draw trunk bone
+                  drawBoneLine(pPelvis, pNeck, ANNOTATION_BONE_COLOR, 3);
+
+                  // 2. Build a reference point directly below the pelvis in 3D (−Y = down)
+                  //    using the same segment length as pelvis→neck for visual consistency.
+                  const pelvisPos = new THREE.Vector3(
+                    joints[pelvisIdx][0],
+                    joints[pelvisIdx][1],
+                    joints[pelvisIdx][2]
+                  );
+                  const neckPos = new THREE.Vector3(
+                    joints[neckIdx][0],
+                    joints[neckIdx][1],
+                    joints[neckIdx][2]
+                  );
+                  const trunkLen = pelvisPos.distanceTo(neckPos);
+                  // −Y is downward in the joint coordinate system
+                  const refPoint3D = pelvisPos.clone().add(new THREE.Vector3(0, -5 * trunkLen, 0));
+
+                  const pRef = transformAndProjectPoint(refPoint3D);
+
+                  if (pRef) {
+                    // 3. Dotted vertical reference line
+                    drawDottedLine(pPelvis, pRef, ANNOTATION_PRIMARY_COLOR, 1.5);
+
+                    // 4. Angle arc: vertex at pelvis, arms toward neck and the vertical ref
+                    drawAngleArc(pPelvis, pNeck, pRef, upperBodyMetrics.trunkInclination);
+                  }
+                }
+
+              } else if (selectedMetric === 'shoulderRotation') {
+                // --- SHOULDER ROTATION ---
+                // Project shoulder-elbow lines onto ground plane (XZ plane)
+                // Extend projected lines backward and show angle on ground plane
+
+                // const pLSh = transformAndProject(lShoulder);
+                // const pRSh = transformAndProject(rShoulder);
+
+                // if (pLSh && pRSh &&
+                //     joints[lShoulder] && joints[lElbow] &&
+                //     joints[rShoulder] && joints[rElbow]) {
+
+                //   // Project shoulder and elbow onto ground plane (Y = 0)
+                //   const lShProj = new THREE.Vector3(joints[lShoulder][0], 0, joints[lShoulder][2]);
+                //   const lElProj = new THREE.Vector3(joints[lElbow][0], 0, joints[lElbow][2]);
+                //   const rShProj = new THREE.Vector3(joints[rShoulder][0], 0, joints[rShoulder][2]);
+                //   const rElProj = new THREE.Vector3(joints[rElbow][0], 0, joints[rElbow][2]);
+
+                //   // Extend projected lines backward past shoulder
+                //   const lExtTipProj = lShProj.clone().multiplyScalar(2).sub(lElProj);
+                //   const rExtTipProj = rShProj.clone().multiplyScalar(2).sub(rElProj);
+
+                //   // Transform and project ground-plane points for visualization
+                //   const pLShProj = transformAndProjectPoint(lShProj);
+                //   const pRShProj = transformAndProjectPoint(rShProj);
+                //   const pLExtProj = transformAndProjectPoint(lExtTipProj);
+                //   const pRExtProj = transformAndProjectPoint(rExtTipProj);
+
+                //   if (pLShProj && pLExtProj && pRShProj && pRExtProj) {
+                //     // Draw vertical dotted lines from shoulders to their ground projections
+                //     const pLEl = transformAndProject(lElbow);
+                //     const pREl = transformAndProject(rElbow);
+                //     if (pLEl) drawDottedLine(pLSh, pLShProj, '#888888', 1);
+                //     if (pREl) drawDottedLine(pRSh, pRShProj, '#888888', 1);
+
+                //     // Draw projected extension lines (dotted)
+                //     drawDottedLine(pLShProj, pLExtProj, '#1aff8c', 1.5);
+                //     drawDottedLine(pRShProj, pRExtProj, '#1aff8c', 1.5);
+
+                //     // Draw closing line between extended tips (solid)
+                //     drawBoneLine(pLExtProj, pRExtProj, '#1aff8c', 1.5);
+
+                //     // Show angle arc at midpoint on ground plane
+                //     const midExt = {
+                //       x: (pLExtProj.x + pRExtProj.x) / 2,
+                //       y: (pLExtProj.y + pRExtProj.y) / 2
+                //     };
+                //     drawAngleArc(midExt, pLExtProj, pRExtProj, upperBodyMetrics.shoulderRotation);
+                //   }
+                // }
+
+              } else if (selectedMetric === 'hipRotation') {
+                // --- HIP ROTATION ---
+                // Project hip-knee lines onto ground plane (XZ plane)
+                // Extend projected lines backward and show angle on ground plane
+
+                // const lHipIdx  = 1;
+                // const lKneeIdx = 2;
+                // const rHipIdx  = 17;
+                // const rKneeIdx = 18;
+
+                // const pLHip  = transformAndProject(lHipIdx);
+                // const pRHip  = transformAndProject(rHipIdx);
+
+                // if (pLHip && pRHip &&
+                //     joints[lHipIdx] && joints[lKneeIdx] &&
+                //     joints[rHipIdx] && joints[rKneeIdx]) {
+
+                //   // Project hip and knee onto ground plane (Y = 0)
+                //   const lHipProj  = new THREE.Vector3(joints[lHipIdx][0], 0, joints[lHipIdx][2]);
+                //   const lKneeProj = new THREE.Vector3(joints[lKneeIdx][0], 0, joints[lKneeIdx][2]);
+                //   const rHipProj  = new THREE.Vector3(joints[rHipIdx][0], 0, joints[rHipIdx][2]);
+                //   const rKneeProj = new THREE.Vector3(joints[rKneeIdx][0], 0, joints[rKneeIdx][2]);
+
+                //   // Extend projected lines backward past hip
+                //   const lExtTipProj = lHipProj.clone().multiplyScalar(2).sub(lKneeProj);
+                //   const rExtTipProj = rHipProj.clone().multiplyScalar(2).sub(rKneeProj);
+
+                //   // Transform and project ground-plane points for visualization
+                //   const pLHipProj = transformAndProjectPoint(lHipProj);
+                //   const pRHipProj = transformAndProjectPoint(rHipProj);
+                //   const pLExtProj = transformAndProjectPoint(lExtTipProj);
+                //   const pRExtProj = transformAndProjectPoint(rExtTipProj);
+
+                //   if (pLHipProj && pLExtProj && pRHipProj && pRExtProj) {
+                //     // Draw vertical dotted lines from hips to their ground projections
+                //     const pLKnee = transformAndProject(lKneeIdx);
+                //     const pRKnee = transformAndProject(rKneeIdx);
+                //     if (pLKnee) drawDottedLine(pLHip, pLHipProj, '#888888', 1);
+                //     if (pRKnee) drawDottedLine(pRHip, pRHipProj, '#888888', 1);
+
+                //     // Draw projected extension lines (dotted)
+                //     drawDottedLine(pLHipProj, pLExtProj, '#1aff8c', 1.5);
+                //     drawDottedLine(pRHipProj, pRExtProj, '#1aff8c', 1.5);
+
+                //     // Draw closing line between extended tips (solid)
+                //     drawBoneLine(pLExtProj, pRExtProj, '#1aff8c', 1.5);
+
+                //     // Show angle arc at midpoint on ground plane
+                //     const midExt = {
+                //       x: (pLExtProj.x + pRExtProj.x) / 2,
+                //       y: (pLExtProj.y + pRExtProj.y) / 2
+                //     };
+                //     drawAngleArc(midExt, pLExtProj, pRExtProj, upperBodyMetrics.hipRotation);
+                //   }
+                // }
+
+              } else if (selectedMetric === 'headPosition') {
+                // --- HEAD POSITION ---
+                // Draw a vertical dotted line from the pelvis upward (same length as
+                // pelvis→head distance) to establish a vertical reference.
+                // Then show the horizontal distance from that vertical line to the
+                // head keypoint (J125) using a measurement bar.
+                const pelvisIdx = 0;
+                const headIdx = 125;
+
+                const pPelvis = transformAndProject(pelvisIdx);
+                const pHead = transformAndProject(headIdx);
+
+                if (pPelvis && pHead && joints[pelvisIdx] && joints[headIdx]) {
+                  const pelvisPos = new THREE.Vector3(
+                    joints[pelvisIdx][0],
+                    joints[pelvisIdx][1],
+                    joints[pelvisIdx][2]
+                  );
+                  const headPos = new THREE.Vector3(
+                    joints[headIdx][0],
+                    joints[headIdx][1],
+                    joints[headIdx][2]
+                  );
+
+                  // Vertical reference point: same Y as head, but X/Z same as pelvis
+                  // This gives us the point directly above pelvis at head height.
+                  const vertRefPoint3D = new THREE.Vector3(
+                    pelvisPos.x,
+                    headPos.y,   // same height as head
+                    pelvisPos.z
+                  );
+
+                  const pVertRef = transformAndProjectPoint(vertRefPoint3D);
+
+                  if (pVertRef) {
+                    // 1. Draw vertical dotted line from pelvis up to the vertical reference point
+                    drawDottedLine(pPelvis, pVertRef, ANNOTATION_PRIMARY_COLOR, 1.5);
+
+                    // 2. Determine left/right for the horizontal measurement
+                    const leftPt = pVertRef.x <= pHead.x ? pVertRef : pHead;
+                    const rightPt = pVertRef.x <= pHead.x ? pHead : pVertRef;
+
+                    // 3. Draw the horizontal distance measurement bar
+                    drawHorizontalDistanceMeasurement(leftPt, rightPt, upperBodyMetrics.headPosition.toFixed(2) + ' m');
+                  }
+                }
+              }
+            }
+
+            // Draw joint highlights
+            if (joints && highlightedJoints.length > 0) {
+              highlightedJointsRef.current.forEach((jointIdx) => {
+                const pt = transformAndProject(jointIdx);
+                if (pt) {
+                  const radius = 8;
+                  overlayCtx.strokeStyle = KEYPOINT_HIGHLIGHT_COLOR;
+                  overlayCtx.lineWidth = 2;
+                  overlayCtx.beginPath();
+                  overlayCtx.arc(pt.x, pt.y, radius, 0, 2 * Math.PI);
+                  overlayCtx.stroke();
+
+                  overlayCtx.fillStyle = KEYPOINT_HIGHLIGHT_COLOR;
+                  overlayCtx.beginPath();
+                  overlayCtx.arc(pt.x, pt.y, 2.5, 0, 2 * Math.PI);
+                  overlayCtx.fill();
+                }
+              });
+            }
+          };
+
           const animate = () => {
+            if (loadCancelled) return;
             animationId = requestAnimationFrame(animate);
             renderer.render(scene, camera);
             drawAnnotations();
           };
           animate();
-
-          meshCleanupRef.current = () => {
-            if (animationId) cancelAnimationFrame(animationId);
-            if (cleanupMouseControls) cleanupMouseControls();
-            overlayCanvas.remove();
-            if (meshCameraRef.current === camera) {
-              meshCameraRef.current = null;
-            }
-            renderer.dispose();
-          };
         },
         undefined,
-        () => {}
+        () => cleanupMeshLoad()
       );
     } catch (err) {
       console.error("Error loading mesh:", err);
     }
   };
 
-  const loadPersonData = useCallback(async (pid) => {
-    if (!pid) return;
+  // Loads a pre-saved example's timeline in place of the backend's
+  // GET /person/{pid} + GET /person/{pid}/joints pair.
+  const loadPersonData = useCallback(async (pid, clip) => {
+    const exampleClip = clip || activeExampleRef.current;
+    if (!pid || !exampleClip) return;
 
     const requestId = personLoadRequestRef.current + 1;
     personLoadRequestRef.current = requestId;
@@ -2595,67 +2360,126 @@ const imageRes = await fetch(`${API}/frames/${frameImageName}`, {
     setIsFramesLoading(true);
     setIsPreloadingAssets(false);
     setLoadingProgress(0);
-
-    const MAX_WAIT_MS = 8 * 60 * 1000;
-    const RETRY_MS = 2000;
-    const startedAt = Date.now();
+    setExampleError(null);
 
     try {
-      while (Date.now() - startedAt < MAX_WAIT_MS) {
-        if (personLoadRequestRef.current !== requestId) return;
-        const [framesRes, jointsRes] = await Promise.all([
-  fetch(`${API}/person/${pid}`, { 
-    cache: "no-store",
-    headers: {
-      'ngrok-skip-browser-warning': 'true'
-    }
-  }),
-  fetch(`${API}/person/${pid}/joints`, { 
-    cache: "no-store",
-    headers: {
-      'ngrok-skip-browser-warning': 'true'
-    }
-  })
-]);
-        if (!framesRes.ok || !jointsRes.ok) {
-          await sleep(RETRY_MS);
-          continue;
-        }
+      const { frames: framesList, jointsData: jointsDataLoaded } = await loadExampleTimeline(exampleClip);
+      if (personLoadRequestRef.current !== requestId) return;
 
-        const framesList = await framesRes.json();
-        const jointsDataLoaded = await jointsRes.json();
+      preloadAssetsForPerson(pid, framesList, exampleClip);
+      if (personLoadRequestRef.current !== requestId) return;
 
-        const hasFrames = Array.isArray(framesList) && framesList.length > 0;
-        const hasJoints = Array.isArray(jointsDataLoaded) && jointsDataLoaded.length > 0;
-
-        if (hasFrames && hasJoints) {
-          await preloadAssetsForPerson(pid, framesList);
-          if (personLoadRequestRef.current !== requestId) return;
-          setFrames(framesList);
-          setJointsData(jointsDataLoaded);
-          return;
-        }
-
-        await sleep(RETRY_MS);
-      }
-
-      console.error(`Timed out waiting for ready outputs for person: ${pid}`);
-      if (personLoadRequestRef.current === requestId) {
-        setFrames([]);
-        setJointsData(null);
-      }
+      setFrames(framesList);
+      setJointsData(jointsDataLoaded);
     } catch (err) {
-      console.error("Error loading data:", err);
+      console.error("Error loading example data:", err);
       if (personLoadRequestRef.current === requestId) {
         setFrames([]);
         setJointsData(null);
+        setExampleError(`Could not load "${exampleClip.label}". ${err.message}`);
       }
     } finally {
       if (personLoadRequestRef.current === requestId) {
         setIsFramesLoading(false);
       }
     }
-  }, [API, preloadAssetsForPerson]);
+  }, [preloadAssetsForPerson]);
+
+  // Previously this polled the pipeline until its outputs were ready:
+  // const loadPersonData = useCallback(async (pid) => {
+  //   if (!pid) return;
+  //
+  //   const requestId = personLoadRequestRef.current + 1;
+  //   personLoadRequestRef.current = requestId;
+  //
+  //   setCurrentFrameIndex(0);
+  //   setFrames([]);
+  //   setJointsData(null);
+  //   setFrameImage(null);
+  //   setIsFramesLoading(true);
+  //   setIsPreloadingAssets(false);
+  //   setLoadingProgress(0);
+  //
+  //   const MAX_WAIT_MS = 8 * 60 * 1000;
+  //   const RETRY_MS = 2000;
+  //   const startedAt = Date.now();
+  //
+  //   try {
+  //     while (Date.now() - startedAt < MAX_WAIT_MS) {
+  //       if (personLoadRequestRef.current !== requestId) return;
+  //       const [framesRes, jointsRes] = await Promise.all([
+  //         fetch(`${API}/person/${pid}`, {
+  //           cache: "no-store",
+  //           headers: { 'ngrok-skip-browser-warning': 'true' }
+  //         }),
+  //         fetch(`${API}/person/${pid}/joints`, {
+  //           cache: "no-store",
+  //           headers: { 'ngrok-skip-browser-warning': 'true' }
+  //         })
+  //       ]);
+  //       if (!framesRes.ok || !jointsRes.ok) {
+  //         await sleep(RETRY_MS);
+  //         continue;
+  //       }
+  //
+  //       const framesList = await framesRes.json();
+  //       const jointsDataLoaded = await jointsRes.json();
+  //
+  //       const hasFrames = Array.isArray(framesList) && framesList.length > 0;
+  //       const hasJoints = Array.isArray(jointsDataLoaded) && jointsDataLoaded.length > 0;
+  //
+  //       if (hasFrames && hasJoints) {
+  //         await preloadAssetsForPerson(pid, framesList);
+  //         if (personLoadRequestRef.current !== requestId) return;
+  //         setFrames(framesList);
+  //         setJointsData(jointsDataLoaded);
+  //         return;
+  //       }
+  //
+  //       await sleep(RETRY_MS);
+  //     }
+  //
+  //     console.error(`Timed out waiting for ready outputs for person: ${pid}`);
+  //     if (personLoadRequestRef.current === requestId) {
+  //       setFrames([]);
+  //       setJointsData(null);
+  //     }
+  //   } catch (err) {
+  //     console.error("Error loading data:", err);
+  //     if (personLoadRequestRef.current === requestId) {
+  //       setFrames([]);
+  //       setJointsData(null);
+  //     }
+  //   } finally {
+  //     if (personLoadRequestRef.current === requestId) {
+  //       setIsFramesLoading(false);
+  //     }
+  //   }
+  // }, [API, preloadAssetsForPerson]);
+
+  // Applies a picked example: its metadata becomes the analysis settings, and
+  // its frame list + joints data are loaded from the static files.
+  const applyExampleClip = useCallback((clip) => {
+    if (!clip) return;
+
+    setActiveExample(clip);
+    activeExampleRef.current = clip;
+
+    setPeople([clip.id]);
+    setSelectedPerson(clip.id);
+    setSelectedShot(clip.shot);
+    setSelectedHandedness(clip.handedness);
+    setSelectedView(clip.view);
+    setHeightCm(clip.heightCm === "" ? "" : String(clip.heightCm));
+    setWeightKg(clip.weightKg === "" ? "" : String(clip.weightKg));
+
+    setHasAnalyzed(false);
+    setShowingSkeletonView(true);
+    setCurrentFrameIndex(0);
+    setIsExampleDialogOpen(false);
+
+    loadPersonData(clip.id, clip);
+  }, [loadPersonData]);
 
   useEffect(() => {
     if (!person) {
@@ -2708,289 +2532,132 @@ const imageRes = await fetch(`${API}/frames/${frameImageName}`, {
     restFramesRef.current = restFrames;
   }, [jointsData, handedness]);
 
-  const vec = (a, b) => [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
-  const norm = (v) => Math.sqrt(v[0] ** 2 + v[1] ** 2 + v[2] ** 2);
-  const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  // ─── 2D Overlay: draw detected pose keypoints on frame image ───
+  useEffect(() => {
+    const canvas = frameViewerOverlayRef.current;
+    const img = frameViewerImageRef.current;
+    if (!canvas || !img) return;
 
-  const angle3D = (a, b, c) => {
-    const ba = vec(b, a);
-    const bc = vec(b, c);
-    const cosAngle = dot(ba, bc) / (norm(ba) * norm(bc));
-    const clampedCos = Math.max(-1, Math.min(1, cosAngle));
-    return Math.acos(clampedCos) * 180 / Math.PI;
-  };
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
 
-  const scaleToHeight = (joints, heightCm) => {
-    const seg = (a, b) => norm(vec(joints[a], joints[b]));
+    const draw = () => {
+      // Size canvas to match display
+      const rect = canvas.getBoundingClientRect();
+      const dpr = window.devicePixelRatio || 1;
+      const cw = Math.max(1, Math.round(rect.width * dpr));
+      const ch = Math.max(1, Math.round(rect.height * dpr));
+      if (canvas.width !== cw || canvas.height !== ch) {
+        canvas.width = cw;
+        canvas.height = ch;
+      }
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, rect.width, rect.height);
 
-    const leftLeg =
-      seg(0, 1) +
-      seg(1, 2) +
-      seg(2, 5);
+      // Need the image loaded and 2D keypoints available
+      if (!img.naturalWidth || !img.naturalHeight) return;
+      if (!overlay2DKeypoints || overlay2DKeypoints.size === 0) return;
 
-    const torso =
-      seg(0, 34) +
-      seg(34, 35) +
-      seg(35, 36) +
-      seg(36, 109);
+      // Compute displayed image rect (object-fit: contain)
+      const imageScale = Math.min(
+        rect.width / img.naturalWidth,
+        rect.height / img.naturalHeight
+      );
+      const dispW = img.naturalWidth * imageScale;
+      const dispH = img.naturalHeight * imageScale;
+      const offsetX = (rect.width - dispW) / 2;
+      const offsetY = (rect.height - dispH) / 2;
 
-    const head = seg(109, 125);
+      // Map pixel coordinates from natural image space → displayed canvas space
+      const scaleX = dispW / img.naturalWidth;
+      const scaleY = dispH / img.naturalHeight;
 
-    const anatomicalHeight = leftLeg + torso + head;
+      const toCanvas = (px, py) => ({
+        x: offsetX + px * scaleX,
+        y: offsetY + py * scaleY
+      });
 
-    return heightCm / anatomicalHeight/2;
-  };
+      // Build projected map (joint index → canvas position)
+      const projected = new Map();
+      overlay2DKeypoints.forEach(({ x, y }, idx) => {
+        projected.set(idx, toCanvas(x, y));
+      });
 
+      if (projected.size === 0) return;
+
+      // ── Draw bones ──
+      ctx.save();
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      ctx.shadowColor = "rgba(0, 0, 0, 0.85)";
+      ctx.shadowBlur = 4;
+
+      OVERLAY_BONE_PAIRS.forEach(([aIdx, bIdx]) => {
+        const a = projected.get(aIdx);
+        const b = projected.get(bIdx);
+        if (!a || !b) return;
+        const highlighted = highlightedJoints.includes(aIdx) || highlightedJoints.includes(bIdx);
+        ctx.strokeStyle = highlighted ? "rgba(77, 163, 255, 0.98)" : "rgba(255, 255, 255, 0.92)";
+        ctx.lineWidth = highlighted ? 4 : 3;
+        ctx.beginPath();
+        ctx.moveTo(a.x, a.y);
+        ctx.lineTo(b.x, b.y);
+        ctx.stroke();
+      });
+
+      // ── Draw keypoints ──
+      projected.forEach((point, idx) => {
+        const highlighted = highlightedJoints.includes(idx);
+        ctx.fillStyle = highlighted ? "#4da3ff" : "#f7fff2";
+        ctx.strokeStyle = "rgba(0, 0, 0, 0.85)";
+        ctx.lineWidth = 2;
+        ctx.shadowColor = "rgba(0, 0, 0, 0.85)";
+        ctx.shadowBlur = 4;
+        ctx.beginPath();
+        ctx.arc(point.x, point.y, highlighted ? 5 : 3.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      });
+      ctx.restore();
+    };
+
+    draw();
+    window.addEventListener("resize", draw);
+    return () => {
+      window.removeEventListener("resize", draw);
+    };
+  }, [
+    overlay2DKeypoints,
+    frameImage,
+    frameImageRenderVersion,
+    highlightedJoints,
+  ]);
+
+  // Metric formulas live in ./analysis/metricFormulas. These wrappers bind the
+  // handedness/view/keypoint-map context so every call site stays unchanged.
   function computeLowerBodyMetrics(joints, prevJoints, heightCm) {
-  const s = scaleToHeight(joints, heightCm);
-
-  const L_Ankle = joints[majorKeypoints.L_Ankle];
-  const R_Ankle = joints[majorKeypoints.R_Ankle];
-  // Calculate horizontal distance only (X-Z plane)
-  const stanceWidth = (norm(vec(L_Ankle, R_Ankle)) * s) / 100;
-
-  const L_Hip = joints[majorKeypoints.L_Hip];
-  const R_Hip = joints[majorKeypoints.R_Hip];
-  const L_Toe = joints[majorKeypoints.L_Foot];
-  // Calculate horizontal distance only (X-Z plane)
-  const strideLength = (norm([L_Toe[0] - L_Hip[0], 0, L_Toe[2] - L_Hip[2]]) * s) / 100;
-  
-  const L_Knee = joints[majorKeypoints.L_Knee];
-  // FIXED: Match old code calculation
-  const frontKneeAngle = angle3D(L_Ankle, L_Knee, L_Hip);
-
-  const L_Foot = joints[majorKeypoints.L_Foot] || L_Ankle;
-  const footVector = vec(L_Foot, L_Ankle);
-
-  let refDir = [0, 0, -1];
-  const handednessNormalized =
-    typeof handedness === "string" ? handedness.trim().toLowerCase() : "";
-  const isLeftHandedRef = handednessNormalized === "left";
-  if (isFrontView) {
-    refDir = [0, 0, -1];
-  } else {
-    refDir = isLeftHandedRef ? [-1, 0, 0] : [1, 0, 0];
+    return computeLowerBodyMetricsFromJoints(joints, prevJoints, heightCm, {
+      majorKeypoints,
+      isFrontView,
+      isLeftHanded: isLeftHandedBatsman
+    });
   }
-
-  const footXZ = [footVector[0], 0, footVector[2]];
-  const refXZ = [refDir[0], 0, refDir[2]];
-  const footLen = norm(footXZ);
-  const refLen = norm(refXZ);
-  let frontFootOrientation = 0;
-  if (footLen > 0 && refLen > 0) {
-    const footN = [footXZ[0] / footLen, 0, footXZ[2] / footLen];
-    const refN = [refXZ[0] / refLen, 0, refXZ[2] / refLen];
-    const dotVal = dot(footN, refN);
-    const crossY = refN[0] * footN[2] - refN[2] * footN[0];
-    const angle = Math.atan2(crossY, dotVal) * 180 / Math.PI;
-    frontFootOrientation = Math.abs(angle)-180;
-  }
-
-  const hipLine = vec(L_Hip, R_Hip);
-  const hipRotationRaw = Math.abs(Math.atan2(hipLine[0], hipLine[2]) * 180 / Math.PI);
-  const hipRotation = isFrontView ? 90 - hipRotationRaw : 180 - hipRotationRaw;
-
-  return {
-    stanceWidth,
-    strideLength,
-    frontKneeAngle,
-    frontFootOrientation,
-    hipRotation
-  };
-}
-  const createUpperBodyFilters = () => ({
-    frontElbowAngle: new OneEuroFilter(30, 0.5, 0.007),
-    trunkInclination: new OneEuroFilter(30, 1.0, 0.01),
-    shoulderRotation: new OneEuroFilter(30, 1.0, 0.01)
-  });
 
   function computeUpperBodyMetrics(joints, prevJoints, heightCm, filters = null) {
-    const s = scaleToHeight(joints, heightCm);
-
-    const Pelvis = joints[majorKeypoints.Pelvis];
-    const Neck = joints[majorKeypoints.Neck];
-    const Head = joints[majorKeypoints.Head];
-    const L_Shoulder = joints[majorKeypoints.L_Shoulder];
-    const L_Elbow = joints[majorKeypoints.L_Elbow];
-    const L_Wrist = joints[majorKeypoints.L_Wrist];
-    const R_Shoulder = joints[majorKeypoints.R_Shoulder];
-
-    const trunkVector = vec(Pelvis, Neck);
-    const vertical = [0, 1, 0];
-    const trunkInclinationRaw = angle3D([0, 0, 0], trunkVector, vertical);
-    const trunkInclinationFiltered = filters ? filters.trunkInclination.filter(trunkInclinationRaw) : trunkInclinationRaw;
-    const trunkInclination = 90 - trunkInclinationFiltered;
-
-    const shoulderLine = vec(L_Shoulder, R_Shoulder);
-    const shoulderRotationRaw = Math.abs(Math.atan2(shoulderLine[0], shoulderLine[2]) * 180 / Math.PI);
-    const shoulderRotationFiltered = filters ? filters.shoulderRotation.filter(shoulderRotationRaw) : shoulderRotationRaw;
-    const shoulderRotation = isFrontView ? 90 - shoulderRotationFiltered : 180 - shoulderRotationFiltered;
-
-    const frontElbowAngleRaw = angle3D(L_Shoulder, L_Elbow, L_Wrist);
-    const frontElbowAngle = filters ? filters.frontElbowAngle.filter(frontElbowAngleRaw) : frontElbowAngleRaw;
-
-    let headPosition = 0;
-    if (prevJoints) {
-      const prevHead = prevJoints[125];
-      headPosition = (norm(vec(prevHead, Head)) * s) / 100;
-    }
-
-    return {
-      trunkInclination,
-      shoulderRotation,
-      frontElbowAngle,
-      headPosition
-    };
+    return computeUpperBodyMetricsFromJoints(joints, prevJoints, heightCm, filters, {
+      majorKeypoints,
+      isFrontView,
+      isLeftHanded: isLeftHandedBatsman
+    });
   }
 
-  const getMetricValueFromJoints = (metricKey, joints, prevJoints) => {
-    if (!joints || joints.length === 0) return null;
-    const s = scaleToHeight(joints, heightCm);
-
-    const Pelvis = joints[majorKeypoints.Pelvis];
-    const Neck = joints[majorKeypoints.Neck];
-    const Head = joints[majorKeypoints.Head];
-    const L_Shoulder = joints[majorKeypoints.L_Shoulder];
-    const L_Elbow = joints[majorKeypoints.L_Elbow];
-    const L_Wrist = joints[majorKeypoints.L_Wrist];
-    const R_Shoulder = joints[majorKeypoints.R_Shoulder];
-    const L_Hip = joints[majorKeypoints.L_Hip];
-    const R_Hip = joints[majorKeypoints.R_Hip];
-    const L_Knee = joints[majorKeypoints.L_Knee];
-    const L_Ankle = joints[majorKeypoints.L_Ankle];
-    const R_Ankle = joints[majorKeypoints.R_Ankle];
-    const L_Foot = joints[majorKeypoints.L_Foot] || L_Ankle;
-
-    switch (metricKey) {
-      case "stanceWidth":
-        return (norm(vec(L_Ankle, R_Ankle)) * s) / 100;
-      case "strideLength":
-        return (norm([L_Foot[0] - L_Hip[0], 0, L_Foot[2] - L_Hip[2]]) * s) / 100;
-      case "frontKneeAngle":
-        return angle3D(L_Ankle, L_Knee, L_Hip);
-      case "frontFootOrientation": {
-        const footVector = vec(L_Foot, L_Ankle);
-        const handednessNormalized =
-          typeof handedness === "string" ? handedness.trim().toLowerCase() : "";
-        const isLeftHandedRef = handednessNormalized === "left";
-        const refDir = isFrontView ? [0, 0, -1] : isLeftHandedRef ? [-1, 0, 0] : [1, 0, 0];
-        const footXZ = [footVector[0], 0, footVector[2]];
-        const refXZ = [refDir[0], 0, refDir[2]];
-        const footLen = norm(footXZ);
-        const refLen = norm(refXZ);
-        if (footLen <= 0 || refLen <= 0) return 0;
-        const footN = [footXZ[0] / footLen, 0, footXZ[2] / footLen];
-        const refN = [refXZ[0] / refLen, 0, refXZ[2] / refLen];
-        const dotVal = dot(footN, refN);
-        const crossY = refN[0] * footN[2] - refN[2] * footN[0];
-        const angle = Math.atan2(crossY, dotVal) * 180 / Math.PI;
-        return Math.abs(angle) - 180;
-      }
-      case "trunkInclination": {
-        const trunkVector = vec(Pelvis, Neck);
-        const vertical = [0, 1, 0];
-        const trunkInclinationRaw = angle3D([0, 0, 0], trunkVector, vertical);
-        return 90 - trunkInclinationRaw;
-      }
-      case "shoulderRotation": {
-        const shoulderLine = vec(L_Shoulder, R_Shoulder);
-        const raw = Math.abs(Math.atan2(shoulderLine[0], shoulderLine[2]) * 180 / Math.PI);
-        return isFrontView ? 90 - raw : 180 - raw;
-      }
-      case "hipRotation": {
-        const hipLine = vec(L_Hip, R_Hip);
-        const raw = Math.abs(Math.atan2(hipLine[0], hipLine[2]) * 180 / Math.PI);
-        return isFrontView ? 90 - raw : 180 - raw;
-      }
-      case "frontElbowAngle":
-        return angle3D(L_Shoulder, L_Elbow, L_Wrist);
-      case "headPosition":
-        if (!prevJoints || !prevJoints[majorKeypoints.Head]) return 0;
-        return (norm(vec(prevJoints[majorKeypoints.Head], Head)) * s) / 100;
-      default:
-        return null;
-    }
-  };
-
-  const METRIC_CLASSIFICATION_RANGES = {
-    stanceWidth: {
-      elite: [0.40, 0.55],
-      great: [[0.35, 0.40], [0.55, 0.60]],
-      good: [0.30, 0.35],
-      average: [0.25, 0.30]
-    },
-
-    strideLength: {
-      elite: [0.20, 0.45],
-      great: [0.45, 0.55],
-      good: [0.55, 0.65],
-      average: [0.65, 0.80]
-    },
-
-    frontKneeAngle: {
-      elite: [140, 155],
-      great: [155, 165],
-      good: [130, 140],
-      average: [120, 130]
-    },
-
-    frontFootOrientation: {
-      elite: [-45, -35],
-      great: [-35, -25],
-      good: [-25, -15],
-      average: [-15, -5]
-    },
-
-    trunkInclination: {
-      elite: [62, 77],
-      great: [77, 85],
-      good: [55, 62],
-      average: [45, 55]
-    },
-
-    shoulderRotation: {
-      elite: [25, 55],
-      great: [55, 70],
-      good: [15, 25],
-      average: [0, 15]
-    },
-
-    hipRotation: {
-      elite: [30, 55],
-      great: [55, 65],
-      good: [20, 30],
-      average: [10, 20]
-    },
-
-    frontElbowAngle: {
-      elite: [100, 130],
-      great: [130, 145],
-      good: [85, 100],
-      average: [70, 85]
-    },
-
-    headPosition: {
-      elite: [-0.10, 0.05],
-      great: [0.05, 0.10],
-      good: [0.10, 0.20],
-      average: [0.20, 0.30]
-    }
-  };
-
-  const toIntervals = (rangeSpec) => {
-    if (!rangeSpec) return [];
-    if (Array.isArray(rangeSpec[0])) {
-      return rangeSpec;
-    }
-    return [rangeSpec];
-  };
-
-  const toNumericInterval = (range) => {
-    const min = Number(range?.min);
-    const max = Number(range?.max);
-    if (!Number.isFinite(min) || !Number.isFinite(max)) return null;
-    return min <= max ? [min, max] : [max, min];
-  };
+  const getMetricValueFromJoints = (metricKey, joints, prevJoints) => (
+    computeMetricValueFromJoints(metricKey, joints, prevJoints, heightCm, {
+      majorKeypoints,
+      isFrontView,
+      isLeftHanded: isLeftHandedBatsman
+    })
+  );
 
   const getMetricClassificationRanges = (metricKey) => {
     const overrideRanges = builtInMetricOverrides[metricKey]?.ranges;
@@ -3034,40 +2701,6 @@ const imageRes = await fetch(`${API}/frames/${frameImageName}`, {
     return "Poor";
   };
 
-
-  const gradeBaseColor = (grade) => {
-    switch (grade) {
-      case "Elite": return "#1aff8c";
-      case "Great": return "#7CFF9E";
-      case "Good": return "#FFD166";
-      case "Average": return "#FFA500";
-      case "Poor": return "#FF5C5C";
-      default: return "#666";
-    }
-  };
-
-  const gradeBgColor = (grade) => {
-    const base = gradeBaseColor(grade);
-    return `${base}22`;
-  };
-
-  const darkenHexColor = (hex, factor = 0.5) => {
-    if (typeof hex !== "string" || !hex.startsWith("#")) return hex;
-    const normalized = hex.length === 4
-      ? `#${hex[1]}${hex[1]}${hex[2]}${hex[2]}${hex[3]}${hex[3]}`
-      : hex;
-    if (normalized.length !== 7) return hex;
-
-    const clamp = (n) => Math.max(0, Math.min(255, Math.round(n)));
-    const r = parseInt(normalized.slice(1, 3), 16);
-    const g = parseInt(normalized.slice(3, 5), 16);
-    const b = parseInt(normalized.slice(5, 7), 16);
-
-    if ([r, g, b].some((v) => Number.isNaN(v))) return hex;
-
-    const scaled = [r, g, b].map((channel) => clamp(channel * factor));
-    return `#${scaled.map((value) => value.toString(16).padStart(2, "0")).join("")}`;
-  };
 
   const getFrameJointsForMetrics = (frameIdx, editedFrames = null) => {
     if (!jointsData || frameIdx < 0 || frameIdx >= jointsData.length) return null;
@@ -3116,7 +2749,7 @@ const imageRes = await fetch(`${API}/frames/${frameImageName}`, {
 
       const frameUpperMetrics = computeFilteredUpperMetricsAtFrame(i, null);
       const frameLowerMetrics = computeLowerBodyMetrics(joints, prevJoints, heightCm);
-      
+
       upperMetrics.push(frameUpperMetrics);
       lowerMetrics.push(frameLowerMetrics);
     }
@@ -3135,7 +2768,7 @@ const imageRes = await fetch(`${API}/frames/${frameImageName}`, {
 
     const upperMetrics = [];
     const lowerMetrics = [];
-    
+
     const editedFrames = skeletonFramesRef.current;
 
     for (let i = 0; i < jointsData.length; i++) {
@@ -3146,7 +2779,7 @@ const imageRes = await fetch(`${API}/frames/${frameImageName}`, {
 
       const frameUpperMetrics = computeFilteredUpperMetricsAtFrame(i, editedFrames);
       const frameLowerMetrics = computeLowerBodyMetrics(joints, prevJoints, heightCm);
-      
+
       upperMetrics.push(frameUpperMetrics);
       lowerMetrics.push(frameLowerMetrics);
     }
@@ -3155,7 +2788,7 @@ const imageRes = await fetch(`${API}/frames/${frameImageName}`, {
     setAllFramesLowerMetrics(lowerMetrics);
   }, [jointsData, heightCm, handedness, editedVersion]);
 
-  
+
 
   useEffect(() => {
     if (frames.length === 0) {
@@ -3170,6 +2803,13 @@ const imageRes = await fetch(`${API}/frames/${frameImageName}`, {
 
     loadGLBModel(frames[currentFrameIndex]);
     loadFrameImage(currentFrameIndex);
+
+    return () => {
+      if (meshCleanupRef.current) {
+        meshCleanupRef.current();
+        meshCleanupRef.current = null;
+      }
+    };
   }, [currentFrameIndex, frames, jointsData, highlightedJoints]);
 
   useEffect(() => {
@@ -3184,7 +2824,8 @@ const imageRes = await fetch(`${API}/frames/${frameImageName}`, {
     const height = skeletonContainerRef.current.clientHeight;
 
     const camera = new THREE.PerspectiveCamera(60, width / height, 0.1, 1000);
-    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    const renderer = skeletonRendererRef.current || new THREE.WebGLRenderer({ antialias: true });
+    skeletonRendererRef.current = renderer;
     renderer.setSize(width, height);
     renderer.setClearColor(0x1a1a1a);
     skeletonContainerRef.current.appendChild(renderer.domElement);
@@ -3298,7 +2939,9 @@ const imageRes = await fetch(`${API}/frames/${frameImageName}`, {
         skeletonGroupRef.current = skeleton;
 
         if (!gizmoGroupRef.current) {
-          gizmoGroupRef.current = createAxisGizmo();
+          const gizmo = createAxisGizmo();
+          axisMeshesRef.current = gizmo.axisMeshes;
+          gizmoGroupRef.current = gizmo.group;
           gizmoGroupRef.current.visible = false;
         }
         skeletonGroup.add(gizmoGroupRef.current);
@@ -3516,8 +3159,8 @@ const imageRes = await fetch(`${API}/frames/${frameImageName}`, {
           if (dragState.dragMode === "axis" && dragState.axis && dragState.startPos) {
             const axisVec =
               dragState.axis === "x" ? [1, 0, 0] :
-              dragState.axis === "y" ? [0, 1, 0] :
-              [0, 0, 1];
+                dragState.axis === "y" ? [0, 1, 0] :
+                  [0, 0, 1];
             const delta = [
               localPoint.x - dragState.startPos[0],
               localPoint.y - dragState.startPos[1],
@@ -3907,7 +3550,7 @@ const imageRes = await fetch(`${API}/frames/${frameImageName}`, {
       overlayCtx.save();
       overlayCtx.strokeStyle = color;
       overlayCtx.lineWidth = lineWidth;
-      overlayCtx.setLineDash( [6, 4]);
+      overlayCtx.setLineDash([6, 4]);
       overlayCtx.beginPath();
       overlayCtx.moveTo(p1.x, p1.y);
       overlayCtx.lineTo(p2.x, p2.y);
@@ -4018,10 +3661,10 @@ const imageRes = await fetch(`${API}/frames/${frameImageName}`, {
         } else if (selectedMetric === 'frontFootOrientation') {
           // --- FRONT FOOT ORIENTATION ---
           const ankleIdx = majorKeypoints.L_Ankle;
-          const footIdx  = majorKeypoints.L_Foot;
+          const footIdx = majorKeypoints.L_Foot;
 
           const pAnkle = transformAndProject(ankleIdx);
-          const pFoot  = transformAndProject(footIdx);
+          const pFoot = transformAndProject(footIdx);
 
           if (pAnkle && pFoot && jointsForAnnotation[ankleIdx] && jointsForAnnotation[footIdx]) {
             // 1. Draw the ankle→foot bone
@@ -4038,7 +3681,7 @@ const imageRes = await fetch(`${API}/frames/${frameImageName}`, {
               jointsForAnnotation[footIdx][1],
               jointsForAnnotation[footIdx][2]
             );
-            
+
             // Foot vector projected on ground plane (Y = 0)
             const footVectorProjected = new THREE.Vector3(
               footPos.x - anklePos.x,
@@ -4046,7 +3689,7 @@ const imageRes = await fetch(`${API}/frames/${frameImageName}`, {
               footPos.z - anklePos.z
             );
             const projectedLen = footVectorProjected.length();
-            
+
             const handednessNormalized =
               typeof handedness === "string" ? handedness.trim().toLowerCase() : "";
             const isLeftHandedRef = handednessNormalized === "left";
@@ -4109,24 +3752,24 @@ const imageRes = await fetch(`${API}/frames/${frameImageName}`, {
       // ============================================================
       if (selectedMetric && upperMetrics && metricAnnotationVisibleRef.current) {
         const lShoulder = majorKeypoints.L_Shoulder;
-        const lElbow   = majorKeypoints.L_Elbow;
-        const lWrist   = majorKeypoints.L_Wrist;
+        const lElbow = majorKeypoints.L_Elbow;
+        const lWrist = majorKeypoints.L_Wrist;
         const rShoulder = majorKeypoints.R_Shoulder;
 
         if (selectedMetric === 'frontElbowAngle') {
           const shoulder = transformAndProject(lShoulder);
-          const elbow    = transformAndProject(lElbow);
-          const wrist    = transformAndProject(lWrist);
+          const elbow = transformAndProject(lElbow);
+          const wrist = transformAndProject(lWrist);
           if (shoulder && elbow && wrist) {
             drawAngleArc(elbow, shoulder, wrist, upperMetrics.frontElbowAngle);
           }
         } else if (selectedMetric === 'trunkInclination') {
           // --- TRUNK INCLINATION ---
           const pelvisIdx = majorKeypoints.Spine3;
-          const neckIdx   = majorKeypoints.Neck;
+          const neckIdx = majorKeypoints.Neck;
 
           const pPelvis = transformAndProject(pelvisIdx);
-          const pNeck   = transformAndProject(neckIdx);
+          const pNeck = transformAndProject(neckIdx);
 
           if (pPelvis && pNeck && jointsForAnnotation[pelvisIdx]) {
             // 1. Draw trunk bone
@@ -4145,7 +3788,7 @@ const imageRes = await fetch(`${API}/frames/${frameImageName}`, {
             );
             const trunkLen = pelvisPos.distanceTo(neckPos);
             // −Y is downward in the joint coordinate system
-            const refPoint3D = pelvisPos.clone().add(new THREE.Vector3(0, -5*trunkLen, 0));
+            const refPoint3D = pelvisPos.clone().add(new THREE.Vector3(0, -5 * trunkLen, 0));
 
             const pRef = transformAndProjectPoint(refPoint3D);
 
@@ -4160,10 +3803,10 @@ const imageRes = await fetch(`${API}/frames/${frameImageName}`, {
         } else if (selectedMetric === 'headPosition') {
           // --- HEAD POSITION ---
           const pelvisIdx = 0;
-          const headIdx   = 125;
+          const headIdx = 125;
 
           const pPelvis = transformAndProject(pelvisIdx);
-          const pHead   = transformAndProject(headIdx);
+          const pHead = transformAndProject(headIdx);
 
           if (pPelvis && pHead && jointsForAnnotation[pelvisIdx] && jointsForAnnotation[headIdx]) {
             const pelvisPos = new THREE.Vector3(
@@ -4191,8 +3834,8 @@ const imageRes = await fetch(`${API}/frames/${frameImageName}`, {
               drawDottedLine(pPelvis, pVertRef, ANNOTATION_PRIMARY_COLOR, 1.5);
 
               // 2. Determine left/right for the horizontal measurement
-              const leftPt  = pVertRef.x <= pHead.x ? pVertRef : pHead;
-              const rightPt = pVertRef.x <= pHead.x ? pHead   : pVertRef;
+              const leftPt = pVertRef.x <= pHead.x ? pVertRef : pHead;
+              const rightPt = pVertRef.x <= pHead.x ? pHead : pVertRef;
 
               // 3. Draw the horizontal distance measurement bar
               drawHorizontalDistanceMeasurement(leftPt, rightPt, upperMetrics.headPosition.toFixed(2) + ' m');
@@ -4291,7 +3934,14 @@ const imageRes = await fetch(`${API}/frames/${frameImageName}`, {
         skeletonCameraRef.current = null;
       }
       overlayCanvas.remove();
-      renderer.dispose();
+      scene.traverse((node) => {
+        if (node.geometry) node.geometry.dispose();
+        if (node.material) {
+          const materials = Array.isArray(node.material) ? node.material : [node.material];
+          materials.forEach((material) => material.dispose());
+        }
+      });
+      renderer.domElement.remove();
     };
   }, [jointsData, currentFrameIndex, highlightedJoints, heightCm, handedness, isEditMode, editedVersion, applySharedCameraZoom]);
 
@@ -4312,98 +3962,10 @@ const imageRes = await fetch(`${API}/frames/${frameImageName}`, {
   // Backward-compatible alias for any stale hot-reload references.
   const toggleAnnotations = toggleOriginalSkeleton;
 
-  const METRIC_DESCRIPTIONS = {
-    stanceWidth: "Distance between the feet in the batting stance. A wider stance increases stability and balance, allowing the batter to delay commitment and react late to ball length.",
-    strideLength: "Forward distance the front foot travels during the step. Shorter strides help maintain balance and control, while excessive stride length can overcommit the body and reduce shot accuracy.",
-    frontKneeAngle: "Angle of the front knee when the ball is struck. A slightly flexed knee provides stability and shock absorption, while locking or collapsing the knee disrupts balance and control.",
-    frontFootOrientation: "Angle of the front foot relative to the pitch direction. An inward-rotated front foot keeps hips from over-opening and helps maintain alignment for off-side strokes.",
-    trunkInclination: "Forward lean of the torso during the peak of the backlift. This positions the head and eyes closer to the expected ball path, improving visual tracking and balance.",
-    shoulderRotation: "Degree to which the shoulders are open at impact. Late shoulder opening supports shot control and direction, whereas early opening increases the risk of hitting across the line.",
-    hipRotation: "Degree of hip opening at contact. Limited hip rotation indicates a control-based technique where precision is prioritised over raw power.",
-    frontElbowAngle: "Angle of the leading arm elbow at contact. A moderately flexed elbow maintains a smooth bat arc and prevents excessive force that could reduce timing consistency.",
-    headPosition: "Horizontal distance between the head and the bat–ball contact point. Keeping the head close to or slightly behind the ball improves visual alignment and increases the likelihood of clean contact."
-  };
-
-  const METRIC_RANGES = { 
-  stanceWidth: {
-    Elite: "0.40–0.55",
-    Great: "0.35–0.40 or 0.55–0.60",
-    Good: "0.30–0.35",
-    Average: "0.25–0.30",
-    Poor: "<0.25 or >0.60"
-  },
-
-  strideLength: {
-    Elite: "0.20–0.45",
-    Great: "0.45–0.55",
-    Good: "0.55–0.65",
-    Average: "0.65–0.80",
-    Poor: "<0.20 or >0.80"
-  },
-
-  frontKneeAngle: {
-    Elite: "140–155°",
-    Great: "155–165°",
-    Good: "130–140°",
-    Average: "120–130°",
-    Poor: "<120° or >165°"
-  },
-
-  frontFootOrientation: {
-    Elite: "-45° to -35°",
-    Great: "-35° to -25°",
-    Good: "-25° to -15°",
-    Average: "-15° to -5°",
-    Poor: ">-5° or <-45°"
-  },
-
-  trunkInclination: {
-    Elite: "62–77°",
-    Great: "77–85°",
-    Good: "55–62°",
-    Average: "45–55°",
-    Poor: "<45° or >85°"
-  },
-
-  shoulderRotation: {
-    Elite: "25–55°",
-    Great: "55–70°",
-    Good: "15–25°",
-    Average: "0–15°",
-    Poor: "<0°"
-  },
-
-  hipRotation: {
-    Elite: "30–55°",
-    Great: "55–65°",
-    Good: "20–30°",
-    Average: "10–20°",
-    Poor: "<10°"
-  },
-
-  frontElbowAngle: {
-    Elite: "100–130°",
-    Great: "130–145°",
-    Good: "85–100°",
-    Average: "70–85°",
-    Poor: "<70° or >145°"
-  },
-
-  headPosition: {
-    Elite: "-0.10 to 0.05 m",
-    Great: "0.05–0.10 m",
-    Good: "0.10–0.20 m",
-    Average: "0.20–0.30 m",
-    Poor: ">0.30 m"
-  }
-};
-
-  // ==================== CHAT ASSISTANT FUNCTIONS ====================
-
   const anatomicalLeadingMap = isLeftHandedBatsman
     ? { left: "R", right: "L" }
     : { left: "L", right: "R" };
-  
+
   // Keypoint name to index mapping for natural language processing
   const KEYPOINT_NAME_MAP = {
     "pelvis": 0, "hips": 0, "hip center": 0,
@@ -4463,14 +4025,6 @@ const imageRes = await fetch(`${API}/frames/${frameImageName}`, {
     "trailing leg": [majorKeypoints.R_Hip, majorKeypoints.R_Knee, majorKeypoints.R_Ankle],
     "front leg": [majorKeypoints.L_Hip, majorKeypoints.L_Knee, majorKeypoints.L_Ankle],
     "back leg": [majorKeypoints.R_Hip, majorKeypoints.R_Knee, majorKeypoints.R_Ankle]
-  };
-
-  const GRADE_PRIORITY = {
-    Poor: 0,
-    Average: 1,
-    Good: 2,
-    Great: 3,
-    Elite: 4
   };
 
   const directionalSemantics = useMemo(() => {
@@ -4601,11 +4155,11 @@ const imageRes = await fetch(`${API}/frames/${frameImageName}`, {
     // Sample frames for context (every 5th frame or less for efficiency)
     const sampleInterval = Math.max(1, Math.floor(totalFrames / 10));
     const sampledFrames = [];
-    
+
     for (let i = 0; i < totalFrames; i += sampleInterval) {
       const upperMetric = allFramesUpperMetrics[i];
       const lowerMetric = allFramesLowerMetrics[i];
-      
+
       if (upperMetric || lowerMetric) {
         sampledFrames.push({
           frame: i + 1,
@@ -4629,7 +4183,7 @@ const imageRes = await fetch(`${API}/frames/${frameImageName}`, {
     let summary = `FRAME-BY-FRAME METRICS (sampled from ${totalFrames} frames):\n`;
     summary += "Format: Frame# | Trunk(°) | Shoulder(°) | Elbow(°) | Head(m) | Stance(m) | Stride(m) | Knee(°)\n";
     summary += "-".repeat(80) + "\n";
-    
+
     for (const f of sampledFrames) {
       const trunk = f.upper?.trunkInclination || "-";
       const shoulder = f.upper?.shoulderRotation || "-";
@@ -4648,7 +4202,7 @@ const imageRes = await fetch(`${API}/frames/${frameImageName}`, {
   const getSkeletonContext = useCallback(() => {
     const currentJoints = skeletonFramesRef.current?.[currentFrameIndex];
     if (!currentJoints) return "No skeleton data available for current frame.";
-    
+
     const relevantJoints = {
       "Pelvis": currentJoints[0],
       "Spine3 (Upper Back)": currentJoints[36],
@@ -4667,7 +4221,7 @@ const imageRes = await fetch(`${API}/frames/${frameImageName}`, {
       "R Knee (Trailing)": currentJoints[majorKeypoints.R_Knee],
       "R Ankle (Trailing)": currentJoints[majorKeypoints.R_Ankle]
     };
-    
+
     let context = "CURRENT FRAME keypoint positions (x, y, z in meters):\n";
     for (const [name, pos] of Object.entries(relevantJoints)) {
       if (pos) {
@@ -4680,18 +4234,18 @@ const imageRes = await fetch(`${API}/frames/${frameImageName}`, {
   // Save current skeleton state to undo history
   const saveToUndoHistory = useCallback(() => {
     if (!skeletonFramesRef.current || skeletonFramesRef.current.length === 0) return;
-    
+
     // Deep clone the current skeleton frames
     const snapshot = skeletonFramesRef.current.map((frame) =>
       frame ? frame.map((joint) => [...joint]) : null
     );
-    
+
     setUndoHistory((prev) => {
       const newHistory = [...prev, snapshot];
       // Keep only last MAX_HISTORY entries
       return newHistory.slice(-MAX_HISTORY);
     });
-    
+
     // Clear redo history when a new edit is made
     setRedoHistory([]);
   }, [MAX_HISTORY]);
@@ -4704,7 +4258,7 @@ const imageRes = await fetch(`${API}/frames/${frameImageName}`, {
   // Undo last skeleton edit
   const handleUndo = useCallback(() => {
     if (undoHistory.length === 0) return;
-    
+
     // Save current state to redo history
     if (skeletonFramesRef.current && skeletonFramesRef.current.length > 0) {
       const currentSnapshot = skeletonFramesRef.current.map((frame) =>
@@ -4712,12 +4266,12 @@ const imageRes = await fetch(`${API}/frames/${frameImageName}`, {
       );
       setRedoHistory((prev) => [...prev, currentSnapshot].slice(-MAX_HISTORY));
     }
-    
+
     // Pop the last undo state and apply it
     const newUndoHistory = [...undoHistory];
     const previousState = newUndoHistory.pop();
     setUndoHistory(newUndoHistory);
-    
+
     if (previousState) {
       skeletonFramesRef.current = previousState.map((frame) =>
         frame ? frame.map((joint) => [...joint]) : null
@@ -4729,7 +4283,7 @@ const imageRes = await fetch(`${API}/frames/${frameImageName}`, {
   // Redo previously undone edit
   const handleRedo = useCallback(() => {
     if (redoHistory.length === 0) return;
-    
+
     // Save current state to undo history
     if (skeletonFramesRef.current && skeletonFramesRef.current.length > 0) {
       const currentSnapshot = skeletonFramesRef.current.map((frame) =>
@@ -4737,12 +4291,12 @@ const imageRes = await fetch(`${API}/frames/${frameImageName}`, {
       );
       setUndoHistory((prev) => [...prev, currentSnapshot].slice(-MAX_HISTORY));
     }
-    
+
     // Pop the last redo state and apply it
     const newRedoHistory = [...redoHistory];
     const nextState = newRedoHistory.pop();
     setRedoHistory(newRedoHistory);
-    
+
     if (nextState) {
       skeletonFramesRef.current = nextState.map((frame) =>
         frame ? frame.map((joint) => [...joint]) : null
@@ -4842,7 +4396,7 @@ const imageRes = await fetch(`${API}/frames/${frameImageName}`, {
     for (const edit of edits) {
       try {
         const { keypoint, axis, delta, absolute, frames: targetFrames } = edit;
-        
+
         // Determine which frames to edit
         let frameIndices = [];
         if (!targetFrames) {
@@ -4884,7 +4438,7 @@ const imageRes = await fetch(`${API}/frames/${frameImageName}`, {
         const keypointLower = keypointRaw.toLowerCase().trim();
         const normalizedKeypoint = normalizeKeypointToken(keypointRaw);
         const mappedKeypoint = KEYPOINT_NAME_MAP[keypointLower] ?? normalizedKeypointMap.get(normalizedKeypoint);
-        
+
         if (mappedKeypoint !== undefined) {
           const mapped = mappedKeypoint;
           keypointIndices = Array.isArray(mapped) ? mapped : [mapped];
@@ -4900,7 +4454,7 @@ const imageRes = await fetch(`${API}/frames/${frameImageName}`, {
           ? directionalSemantics.axisAliases[axis.toLowerCase().trim()]
           : null;
         const axisIndex = typeof axis === "number" ? axis : axisAlias?.index;
-        
+
         if (axisIndex === undefined || axisIndex < 0 || axisIndex > 2) {
           errors.push(`Invalid axis: ${axis}`);
           continue;
@@ -5040,20 +4594,14 @@ const imageRes = await fetch(`${API}/frames/${frameImageName}`, {
 
     return {
       success: appliedCount > 0,
-      message: appliedCount > 0 
+      message: appliedCount > 0
         ? `Applied ${appliedCount} edit(s) successfully.${errors.length > 0 ? ` Warnings: ${errors.join("; ")}` : ""}`
         : `Failed to apply edits. Errors: ${errors.join("; ")}`
     };
   }, [currentFrameIndex, KEYPOINT_NAME_MAP, saveToUndoHistory, majorKeypoints, heightCm, handedness, isFrontView, recordUserModifiedFrame, directionalSemantics]);
 
-  // Process chat message with LangChain + Groq
+  // Process chat message with the Groq-backed editing agent
   const processChatMessage = useCallback(async (userMessage) => {
-    if (!groqApiKey) {
-      setChatError("Please enter your Groq API key to use the chat assistant.");
-      setShowApiKeyInput(true);
-      return;
-    }
-
     setIsChatLoading(true);
     setChatError(null);
 
@@ -5062,153 +4610,32 @@ const imageRes = await fetch(`${API}/frames/${frameImageName}`, {
     setChatMessages((prev) => [...prev, newUserMessage]);
 
     try {
-      const chat = new ChatGroq({
-        apiKey: groqApiKey,
-        model: "llama-3.3-70b-versatile",
-        temperature: 0.3,
-        maxTokens: 2048
-      });
-
       const skeletonContext = getSkeletonContext();
       const frameMetrics = getFrameByFrameMetrics();
-      
+
       const userHasDirectionalIntent = hasExplicitDirectionalIntent(userMessage);
 
-      const systemPrompt = `You are an expert batting biomechanics coach helping users improve their technique by analyzing body movement.
-Your goal is to help users understand what aspects of their technique need improvement and provide simple, actionable guidance that anyone can understand—without requiring technical knowledge.
+      const systemPrompt = buildEditingAgentSystemPrompt({
+        directionalSemantics,
+        currentFrameIndex,
+        totalFrames: frames.length,
+        skeletonContext,
+        frameMetrics
+      });
 
-CURRENT STATE:
-- Current frame: ${currentFrameIndex + 1} of ${frames.length}
-- Edit propagation: always ON by default (use "all" unless user explicitly asks for frame-limited edits)
-- Batsman handedness: ${directionalSemantics.handednessLabel}
-- Camera view: ${directionalSemantics.viewLabel}
+      const responseContent = await callAiAgent("editing", {
+        systemPrompt,
+        humanPrompt: userMessage,
+        history: chatMessages.slice(-10)
+      });
 
-${skeletonContext}
+      const parsedResponse = extractJsonObject(responseContent)
+        || { explanation: responseContent || "I could not interpret that request.", edits: [] };
 
-${frameMetrics}
-
-COMMUNICATION GUIDELINES:
-1. Always be user-friendly and non-technical—avoid jargon like "increase shoulder rotation" or "change arm angle"
-2. Use clear, observable descriptions instead:
-   - Instead of: "Increase shoulder rotation"
-   - Say: "Your shoulder line is not rotating enough. Focus on rotating your shoulders more toward the bowler early in your movement"
-3. Describe the PROBLEM first (what is happening and why it matters), then SOLUTION (what to focus on)
-4. Use everyday movement language: "move more", "hold steady", "rotate", "lean", "extend"
-5. Explain the benefit: balance, vision, power generation, accuracy, etc.
-
-BIOMECHANICAL PRIORITIES:
-1. Keep edits physically plausible and coordinated across body segments.
-2. Prefer small, conservative adjustments over large jumps.
-3. Maintain balance and stability (pelvis/head control, avoid unrealistic limb displacement).
-4. Respect shot phase intent:
-   - preBacklift: setup/posture preparation
-   - backliftToContact: downswing and contact mechanics
-   - postContact: follow-through
-
-BODY REGIONS (use these plain descriptions instead of metric names):
-- Trunk/Core: your upright posture and lean forward angle
-- Shoulders: rotation and alignment
-- Elbows: bend angle and control
-- Head/Eyes: steadiness and position
-- Stance: how your feet are positioned
-- Legs: movement and flexibility
-- Knees: angle and stability
-- Hips: rotation and drive
-
-KEYPOINT NAMING CONVENTION (IMPORTANT):
-- L_* means Leading side in batting stance.
-- R_* means Trailing side in batting stance.
-- Do not reinterpret L/R as anatomical left/right.
-- If user says "left/right", resolve it using batsman handedness; if ambiguous, prefer L/R names in output.
-
-KEYPOINTS YOU MAY MODIFY:
-- Body: pelvis, spine1, spine2, spine3, neck, head
-- Arms: l shoulder (leading), r shoulder (trailing), l elbow, r elbow, l wrist, r wrist
-- Legs: l hip, r hip, l knee, r knee, l ankle, l foot, r ankle, r foot
-- Groups: leading arm, trailing arm, leading leg, trailing leg, front leg, back leg, shoulders, elbows, wrists, hands, knees, ankles, feet, arms, legs, torso, upper body, lower body
-
-AXIS REFERENCE (CONTEXT-AWARE):
-- ${directionalSemantics.directionLine}
-- Return axis as x/y/z whenever possible.
-- If using words like left/right/forward/backward as axis, use this mapping exactly.
-- For angle corrections, prefer increase/decrease phrasing over positional words.
-
-EDIT SIZE GUIDELINES:
-- Units are meters.
-- Typical safe delta per edit: 0.005 to 0.06 m.
-- Use >0.08 m only if user explicitly asks for a large correction.
-- Prefer fewer, high-impact edits over many noisy edits.
-
-OPTIMIZATION RULE:
-- If user explicitly specifies direction (up/down/forward/backward/increase/decrease), follow it.
-- If direction is not explicit, choose edit direction that improves metric grades toward Good/Great/Elite.
-- Prioritize corrections in the most relevant phase/frames for the requested metric.
-
-FRAME TARGETING RULES:
-- Use "current" if user asks for current frame only.
-- Use frame ranges/indices when user mentions a phase/problem interval.
-- If user says "throughout" or no frame restriction is given, use "all".
-- For phase-focused fixes, target compact ranges around problematic frames instead of all frames when possible.
-
-OUTPUT FORMAT (STRICT):
-Respond with JSON only:
-{
-  "explanation": "brief description of what will be adjusted and why (plain language, no technical jargon)",
-  "edits": [
-    {
-      "keypoint": "left elbow",
-      "axis": "y",
-      "delta": 0.02,
-      "preserveDirection": true,
-      "frames": "10-20"
-    }
-  ]
-}
-
-OUTPUT RULES:
-- Do not include markdown fences.
-- Do not include any text outside JSON.
-- If request is unclear or unsafe/unrealistic, return:
-{"explanation":"I need more information to help. Please describe what part of your movement feels off or what you'd like to improve.","edits":[]}
-
-EXAMPLES:
-1) User: "my shoulders aren't rotating enough"
-{"explanation":"Increasing shoulder rotation during your overall movement to help you generate more power and stay balanced.","edits":[{"keypoint":"l shoulder","axis":"z","delta":0.02,"frames":"5-20"},{"keypoint":"r shoulder","axis":"z","delta":-0.02,"frames":"5-20"}]}
-
-2) User: "I'm leaning too far back"
-{"explanation":"Adjusting your posture to have a slight forward lean instead of leaning back, which helps with balance and seeing the ball better.","edits":[{"keypoint":"spine3","axis":"z","delta":0.025,"frames":[3,4,5,6,7,8,9]}]}
-
-3) User: "my head is moving too much at impact"
-{"explanation":"Reducing head movement around contact to help you watch the ball and maintain better balance through the shot.","edits":[{"keypoint":"head","axis":"x","delta":-0.008,"frames":"12-18"},{"keypoint":"head","axis":"z","delta":-0.008,"frames":"12-18"}]}`;
-
-      // Build conversation history for memory
-      const messages = [
-        new SystemMessage(systemPrompt),
-        ...chatMessages.slice(-10).map((msg) => 
-          msg.role === "user" ? new HumanMessage(msg.content) : new AIMessage(msg.content)
-        ),
-        new HumanMessage(userMessage)
-      ];
-
-      const response = await chat.invoke(messages);
-      const responseContent = response.content;
-
-      // Try to parse the response as JSON
-      let parsedResponse;
-      try {
-        // Extract JSON from response (handle markdown code blocks)
-        const jsonMatch = responseContent.match(/```(?:json)?\s*([\s\S]*?)```/) || 
-                         responseContent.match(/(\{[\s\S]*\})/);
-        const jsonStr = jsonMatch ? jsonMatch[1].trim() : responseContent.trim();
-        parsedResponse = JSON.parse(jsonStr);
-      } catch (parseErr) {
-        // If not JSON, treat as plain text response
-        parsedResponse = { explanation: responseContent, edits: [] };
-      }
       // Apply edits if any
       console.log("[Editing Agent JSON Output]", JSON.stringify(parsedResponse));
       let resultMessage = parsedResponse.explanation || "I processed your request.";
-      
+
       if (parsedResponse.edits && parsedResponse.edits.length > 0) {
         const editResult = applySkeletonEdits(parsedResponse.edits, {
           autoOrientToBetterGrades: !userHasDirectionalIntent,
@@ -5223,22 +4650,25 @@ EXAMPLES:
     } catch (err) {
       console.error("Chat error:", err);
       let errorMessage = "An error occurred while processing your request.";
-      
-      if (err.message?.includes("401") || err.message?.includes("Invalid API Key")) {
-        errorMessage = "Invalid API key. Please check your Groq API key and try again.";
-        setShowApiKeyInput(true);
-      } else if (err.message?.includes("429")) {
-        errorMessage = "Rate limit exceeded. Please wait a moment and try again.";
-      } else if (err.message?.includes("network") || err.message?.includes("fetch")) {
-        errorMessage = "Network error. Please check your internet connection.";
+
+      if (err.status === 401 || err.status === 403) {
+        errorMessage = "The AI backend rejected the Groq API key. Check GROQ_API_KEY in the server .env.";
+      } else if (err.status === 429) {
+        errorMessage = "Groq rate limit exceeded. Please wait a moment and try again.";
+      } else if (err.status === 500 && /GROQ_API_KEY/.test(err.message || "")) {
+        errorMessage = "GROQ_API_KEY is not configured on the AI backend.";
+      } else if (err.message?.includes("Failed to fetch")) {
+        errorMessage = "Could not reach the AI backend. Is `npm run server` running on port 3001?";
+      } else if (err.message) {
+        errorMessage = err.message;
       }
-      
+
       setChatError(errorMessage);
       setChatMessages((prev) => [...prev, { role: "assistant", content: `Error: ${errorMessage}` }]);
     } finally {
       setIsChatLoading(false);
     }
-  }, [groqApiKey, chatMessages, getSkeletonContext, getFrameByFrameMetrics, applySkeletonEdits, currentFrameIndex, frames.length, directionalSemantics]);
+  }, [chatMessages, getSkeletonContext, getFrameByFrameMetrics, applySkeletonEdits, currentFrameIndex, frames.length, directionalSemantics]);
 
   // Voice recognition setup
   const startVoiceInput = useCallback(() => {
@@ -5249,7 +4679,7 @@ EXAMPLES:
 
     const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
     const recognition = new SpeechRecognition();
-    
+
     recognition.continuous = false;
     recognition.interimResults = true;
     recognition.lang = "en-US";
@@ -5263,9 +4693,9 @@ EXAMPLES:
       const transcript = Array.from(event.results)
         .map((result) => result[0].transcript)
         .join("");
-      
+
       setChatInput(transcript);
-      
+
       // If this is a final result, process it
       if (event.results[0].isFinal) {
         setTimeout(() => {
@@ -5280,7 +4710,7 @@ EXAMPLES:
     recognition.onerror = (event) => {
       console.error("Speech recognition error:", event.error);
       setIsListening(false);
-      
+
       if (event.error === "not-allowed") {
         setChatError("Microphone access denied. Please allow microphone access to use voice input.");
       } else if (event.error === "no-speech") {
@@ -5303,14 +4733,6 @@ EXAMPLES:
       recognitionRef.current.stop();
       setIsListening(false);
     }
-  }, []);
-
-  // Save API key to localStorage
-  const saveApiKey = useCallback((key) => {
-    setGroqApiKey(key);
-    localStorage.setItem("groq_api_key", key);
-    setShowApiKeyInput(false);
-    setChatError(null);
   }, []);
 
   // Auto-scroll chat to bottom
@@ -5387,28 +4809,28 @@ EXAMPLES:
           pointerEvents: "none"
         }}
       >
-      <p style={{ margin: "0 0 10px 0", color: "#ffffff", fontSize: "13px" }}>
-        {description}
-      </p>
-      <table style={{
-        width: "100%",
-        borderCollapse: "collapse",
-        fontSize: "13px",
-        textAlign: "left"
-      }}>
-        <tbody>
-          {["Elite", "Great", "Good", "Average", "Poor"].map((grade) => (
-            <tr key={grade}>
-              <td style={{ padding: "4px 6px", borderBottom: "1px solid #333", fontWeight: "600", color: grade === "Elite" ? "#1aff8c" : grade === "Great" ? "#7CFF9E" : grade === "Good" ? "#FFD166" : grade === "Average" ? "#FFA500" : "#FF5C5C" }}>
-                {grade}
-              </td>
-              <td style={{ padding: "4px 6px", borderBottom: "1px solid #333", textAlign: "left" }}>
-                {ranges[grade]}
-              </td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
+        <p style={{ margin: "0 0 10px 0", color: "#ffffff", fontSize: "13px" }}>
+          {description}
+        </p>
+        <table style={{
+          width: "100%",
+          borderCollapse: "collapse",
+          fontSize: "13px",
+          textAlign: "left"
+        }}>
+          <tbody>
+            {["Elite", "Great", "Good", "Average", "Poor"].map((grade) => (
+              <tr key={grade}>
+                <td style={{ padding: "4px 6px", borderBottom: "1px solid #333", fontWeight: "600", color: grade === "Elite" ? "#1aff8c" : grade === "Great" ? "#7CFF9E" : grade === "Good" ? "#FFD166" : grade === "Average" ? "#FFA500" : "#FF5C5C" }}>
+                  {grade}
+                </td>
+                <td style={{ padding: "4px 6px", borderBottom: "1px solid #333", textAlign: "left" }}>
+                  {ranges[grade]}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
       </div>
     );
   };
@@ -5513,87 +4935,11 @@ EXAMPLES:
     );
   };
 
-  const findAbsoluteMinimumIndex = (series) => {
-    if (!series || series.length === 0) return null;
-    const safe = series.map((v) => (Number.isFinite(v) ? v : null));
-    let minIndex = null;
-    let minValue = Infinity;
-    for (let i = 0; i < safe.length; i++) {
-      const v = safe[i];
-      if (v === null) continue;
-      if (v < minValue) {
-        minValue = v;
-        minIndex = i;
-      }
-    }
-    return minIndex;
-  };
-
-  const findMaximumIndex = (series) => {
-    if (!series || series.length === 0) return null;
-    const safe = series.map((v) => (Number.isFinite(v) ? v : null));
-    let maxIndex = null;
-    let maxValue = -Infinity;
-    for (let i = 0; i < safe.length; i++) {
-      const v = safe[i];
-      if (v === null) continue;
-      if (v > maxValue) {
-        maxValue = v;
-        maxIndex = i;
-      }
-    }
-    return maxIndex;
-  };
-
-  const quantile = (values, q) => {
-    if (!Array.isArray(values) || values.length === 0) return null;
-    const sorted = [...values].sort((a, b) => a - b);
-    const pos = (sorted.length - 1) * q;
-    const base = Math.floor(pos);
-    const rest = pos - base;
-    if (sorted[base + 1] !== undefined) {
-      return sorted[base] + rest * (sorted[base + 1] - sorted[base]);
-    }
-    return sorted[base];
-  };
-
-  const normalizeSeriesRobust = (series) => {
-    if (!Array.isArray(series) || series.length === 0) return [];
-    const finite = series.filter((v) => Number.isFinite(v));
-    if (finite.length === 0) return series.map(() => 0);
-    if (finite.length === 1) {
-      const only = finite[0];
-      return series.map((v) => (Number.isFinite(v) && v === only ? 1 : 0));
-    }
-
-    const lo = quantile(finite, 0.1);
-    const hi = quantile(finite, 0.9);
-    if (!Number.isFinite(lo) || !Number.isFinite(hi) || hi <= lo) {
-      const min = Math.min(...finite);
-      const max = Math.max(...finite);
-      if (max <= min) return series.map((v) => (Number.isFinite(v) ? 1 : 0));
-      return series.map((v) => (
-        Number.isFinite(v) ? Math.max(0, Math.min(1, (v - min) / (max - min))) : 0
-      ));
-    }
-
-    return series.map((v) => (
-      Number.isFinite(v) ? Math.max(0, Math.min(1, (v - lo) / (hi - lo))) : 0
-    ));
-  };
-
-  const buildAbsDeltaSeries = (series) => (
-    (series || []).map((v, i, arr) => {
-      if (i === 0 || !Number.isFinite(v) || !Number.isFinite(arr[i - 1])) return 0;
-      return Math.abs(v - arr[i - 1]);
-    })
-  );
-
   const TrendMini = ({
     data,
     baselineData = null,
     width = 200,
-    height = 120,
+    height = 320,
     onSelectFrame,
     currentIndex,
     classifyKey,
@@ -5620,7 +4966,7 @@ EXAMPLES:
     const metricRanges = classifyKey ? getMetricClassificationRanges(classifyKey) : null;
     const flattenedRanges = metricRanges
       ? ["elite", "great", "good", "average"]
-          .flatMap((gradeKey) => toIntervals(metricRanges[gradeKey]))
+        .flatMap((gradeKey) => toIntervals(metricRanges[gradeKey]))
       : [];
 
     const rangeMins = flattenedRanges.map(([min]) => min);
@@ -5653,8 +4999,8 @@ EXAMPLES:
     const baselineValues = safeBaseline ? safeBaseline.slice(0, sharedLen) : null;
     const baselinePoints = safeBaseline
       ? baselineValues.map((v, i) => {
-          return v === null ? null : { x: toX(i, sharedLen), y: toY(v) };
-        })
+        return v === null ? null : { x: toX(i, sharedLen), y: toY(v) };
+      })
       : [];
 
     const nearestDefinedPointIndex = (seriesPoints, targetIndex) => {
@@ -5674,19 +5020,19 @@ EXAMPLES:
     const gradeColors = classifyKey ? grades.map((g) => gradeBaseColor(g)) : [];
     const gradeBands = metricRanges
       ? [
-          { label: "Elite", key: "elite" },
-          { label: "Great", key: "great" },
-          { label: "Good", key: "good" },
-          { label: "Average", key: "average" }
-        ].flatMap(({ label, key }) =>
-          toIntervals(metricRanges[key]).map(([bandMin, bandMax], idx) => ({
-            id: `${label}-${idx}`,
-            label,
-            min: bandMin,
-            max: bandMax,
-            color: `${gradeBaseColor(label)}1f`
-          }))
-        )
+        { label: "Elite", key: "elite" },
+        { label: "Great", key: "great" },
+        { label: "Good", key: "good" },
+        { label: "Average", key: "average" }
+      ].flatMap(({ label, key }) =>
+        toIntervals(metricRanges[key]).map(([bandMin, bandMax], idx) => ({
+          id: `${label}-${idx}`,
+          label,
+          min: bandMin,
+          max: bandMax,
+          color: `${gradeBaseColor(label)}1f`
+        }))
+      )
       : [];
     const mergedNonPoorIntervals = (() => {
       if (flattenedRanges.length === 0) return [];
@@ -5763,9 +5109,9 @@ EXAMPLES:
     return (
       <svg
         width="100%"
-        height={height}
+        height="100%"
         viewBox={`0 0 ${width} ${height}`}
-        preserveAspectRatio="none"
+        preserveAspectRatio="xMidYMid meet"
         style={{ display: "block", background: "#0b0b0b", borderRadius: "6px", cursor: "pointer" }}
         onClick={(e) => {
           const rect = e.currentTarget.getBoundingClientRect();
@@ -5883,11 +5229,11 @@ EXAMPLES:
           const isBackliftToContact =
             markerIdx !== null && contactIdx !== null && i >= markerIdx && i < contactIdx;
           const isPostContact = contactIdx !== null && i >= contactIdx;
-          
+
           // Handle custom phases if provided
           let highlightSegment = false;
           let hasCustomPhasePriority = false;
-          
+
           if (customPhases && customPhases.length > 0 && customPhases.length < 3) {
             // Custom metric with 1 or 2 phases selected - highlight those phases
             hasCustomPhasePriority = true;
@@ -5908,7 +5254,7 @@ EXAMPLES:
               (isBackliftToContactMetric && isBackliftToContact);
             hasCustomPhasePriority = isTrunkPhaseMetric || isBackliftToContactMetric;
           }
-          
+
           const hasPhasePriority = hasCustomPhasePriority;
           const segmentStroke = hasPhasePriority && !highlightSegment
             ? darkenHexColor(stroke, 0.42)
@@ -6004,7 +5350,8 @@ EXAMPLES:
     return Math.max(0, Math.min(frameCount - 1, Math.floor((frameCount - 1) * (1 / 3))));
 
     /*
-    Previous dynamic backlift-frame logic (commented out for now):
+    Previous dynamic backlift-frame logic (commented out for now).
+    Series helpers it used live in ./analysis/seriesStats.
     const series = allFramesUpperMetrics.map((m) => (m ? m.trunkInclination : null));
     return findAbsoluteMinimumIndex(series);
     */
@@ -6016,7 +5363,8 @@ EXAMPLES:
     return Math.max(0, Math.min(frameCount - 1, Math.floor((frameCount - 1) * (2 / 3))));
 
     /*
-    Previous dynamic contact-frame logic (commented out for now):
+    Previous dynamic contact-frame logic (commented out for now).
+    Series helpers it used live in ./analysis/seriesStats.
 
     // Legacy fallback: elbow extension peak.
     const elbowSeries = allFramesUpperMetrics.map((m) => (m ? m.frontElbowAngle : null));
@@ -6087,45 +5435,6 @@ EXAMPLES:
     return rankedPool[0]?.idx ?? fallbackIndex;
     */
   }, [allFramesUpperMetrics]);
-
-  const GRADE_RANK = {
-    Poor: 0,
-    Average: 1,
-    Good: 2,
-    Great: 3,
-    Elite: 4
-  };
-
-  const IMPORTANT_PHASE_METRICS = {
-    trunkInclination: "preBacklift",
-    shoulderRotation: "backliftToContact",
-    hipRotation: "backliftToContact",
-    frontKneeAngle: "backliftToContact"
-  };
-
-  const METRIC_UNITS = {
-    stanceWidth: "m",
-    strideLength: "m",
-    frontKneeAngle: "deg",
-    frontFootOrientation: "deg",
-    trunkInclination: "deg",
-    shoulderRotation: "deg",
-    hipRotation: "deg",
-    frontElbowAngle: "deg",
-    headPosition: "m"
-  };
-
-  const METRIC_REGION_MAP = {
-    stanceWidth: "leg",
-    strideLength: "leg",
-    frontKneeAngle: "leg",
-    frontFootOrientation: "leg",
-    trunkInclination: "arm",
-    shoulderRotation: "arm",
-    hipRotation: "leg",
-    frontElbowAngle: "arm",
-    headPosition: "arm"
-  };
 
   const buildSuggestionCacheKey = (suggestion) => {
     if (!suggestion || !suggestion.metricKey) return null;
@@ -6323,150 +5632,27 @@ EXAMPLES:
     };
   };
 
-  const ensureTwoParagraphSuggestion = (rawText, fallbackText = "") => {
-    const source = String(rawText || fallbackText || "")
-      .replace(/\r\n/g, "\n")
-      .replace(/[ \t]+/g, " ")
-      .replace(/\n{3,}/g, "\n\n")
-      .trim();
-
-    if (!source) return "";
-
-    const paragraphs = source
-      .split(/\n\s*\n/)
-      .map((p) => p.trim())
-      .filter(Boolean);
-
-    if (paragraphs.length >= 2) {
-      return `${paragraphs[0]}\n\n${paragraphs[1]}`;
-    }
-
-    const oneLine = paragraphs[0] || source;
-    const sentences = (oneLine.match(/[^.!?]+[.!?]?/g) || [])
-      .map((s) => s.trim())
-      .filter(Boolean);
-
-    if (sentences.length >= 2) {
-      return `${sentences[0]}\n\n${sentences.slice(1).join(" ")}`;
-    }
-
-    return oneLine;
-  };
-
-  const splitSuggestionSections = (text) => {
-    const cleaned = String(text || "")
-      .replace(/\r\n/g, "\n")
-      .replace(/\n{3,}/g, "\n\n")
-      .trim();
-
-    if (!cleaned) {
-      return { problem: "", suggestion: "" };
-    }
-
-    const stripLabel = (value) => String(value || "")
-      .replace(/^(problem|issue)\s*:\s*/i, "")
-      .replace(/^(suggestion|solution|fix)\s*:\s*/i, "")
-      .trim();
-
-    const paragraphs = cleaned
-      .split(/\n\s*\n/)
-      .map((part) => part.trim())
-      .filter(Boolean);
-
-    if (paragraphs.length >= 2) {
-      return {
-        problem: stripLabel(paragraphs[0]),
-        suggestion: stripLabel(paragraphs.slice(1).join(" "))
-      };
-    }
-
-    const sentences = (cleaned.match(/[^.!?]+[.!?]?/g) || [])
-      .map((item) => item.trim())
-      .filter(Boolean);
-
-    if (sentences.length >= 2) {
-      return {
-        problem: stripLabel(sentences[0]),
-        suggestion: stripLabel(sentences.slice(1).join(" "))
-      };
-    }
-
-    return { problem: stripLabel(cleaned), suggestion: "" };
-  };
-
   const generateNaturalSuggestionText = useCallback(async (suggestion) => {
     if (!suggestion) return "";
-    if (!groqApiKey) return suggestion.text;
+    // Back off after a rate limit so every metric card does not keep retrying.
+    if (isSuggestionAgentBlocked()) {
+      return ensureTwoParagraphSuggestion(suggestion.text);
+    }
 
-    const systemPrompt = `You are a movement coach generating simple, direct coaching suggestions.
-
-Output Format - 2 paragraphs separated by blank line:
-
-PARAGRAPH 1 (Problem): 1 sentence describing what is wrong. Use simple observation without jargon.
-  Example: "Your shoulders are rotating too much during the swing."
-  Example: "Your front knee is not bending enough."
-
-PARAGRAPH 2 (Solution): 1 sentence with a generic movement action. Use this exact format: [Body part] [direction/movement]
-  Examples: "Try to move your shoulder backward." or "Rotate your hip inward." or "Move forward." or "Lean back."
-  - Use simple verbs: move, rotate, lean, extend, bend, keep, hold
-  - Use simple directions: forward, backward, inward, outward, up, down, left, right
-  - Prescriptive language is allowed and preferred: "Try to...", "Focus on...", "Make sure to..."
-  - Be direct and minimal: 40 words maximum
-
-Rules:
-- NEVER use technical terms: angles, inclination, rotation metrics, elite ranges, technique
-- You may use prescriptive coaching phrases such as "try to", "focus on", "make sure", "you should"
-- Return exactly 2 paragraphs with 1 blank line between
-- Respect direction context (left/right based on handedness and view)`;
-
-    const metricName = suggestion.metricName || METRIC_LABELS[suggestion.metricKey] || suggestion.metricKey;
-    const suggestionUnit = suggestion.unit || METRIC_UNITS[suggestion.metricKey] || "m";
-    const unit = suggestionUnit === "deg" || suggestionUnit === "°" ? "degrees" : "meters";
-    const region = suggestion.region || METRIC_REGION_MAP[suggestion.metricKey] || "arm";
-
-    const humanPrompt = `Movement instructions:
-1) ${suggestion.text}
-
-Context:
-- Region: ${region}
-- Metric: ${metricName}
-- Current value: ${Number.isFinite(suggestion.value) ? suggestion.value.toFixed(2) : "N/A"} ${unit}
-- Target value: ${Number.isFinite(suggestion.targetValue) ? suggestion.targetValue.toFixed(2) : "N/A"} ${unit}
-- Phase: ${suggestion.phaseLabel}
-- Grade: ${suggestion.grade}
-- Handedness: ${directionalSemantics.handednessLabel}
-- Camera view: ${directionalSemantics.viewLabel}
-- Direction mapping: ${directionalSemantics.directionLine}
-
-Return only 2 paragraphs: first problem, second solution.`;
+    const systemPrompt = buildSuggestionAgentSystemPrompt(directionalSemantics);
+    const humanPrompt = buildSuggestionAgentHumanPrompt(suggestion);
 
     try {
-      const chat = new ChatGroq({
-        apiKey: groqApiKey,
-        model: "llama-3.3-70b-versatile",
-        temperature: 0.2,
-        maxTokens: 120
-      });
-
-      const response = await chat.invoke([
-        new SystemMessage(systemPrompt),
-        new HumanMessage(humanPrompt)
-      ]);
-
-      const text = String(response?.content || "")
-        .replace(/\r\n/g, "\n")
-        .replace(/[ \t]+/g, " ")
-        .replace(/\n{3,}/g, "\n\n")
-        .split("\n")
-        .map((line) => line.trim())
-        .join("\n")
-        .trim();
-      return ensureTwoParagraphSuggestion(text, suggestion.text);
+      const content = await callAiAgent("suggestion", { systemPrompt, humanPrompt });
+      return ensureTwoParagraphSuggestion(content, suggestion.text);
     } catch (err) {
-      console.error("Failed to generate natural metric suggestion:", err);
-      return ensureTwoParagraphSuggestion(suggestion.text, suggestion.text);
+      if (err.status === 429) {
+        blockSuggestionAgentFor(60_000);
+      }
+      console.error("Suggestion agent error:", err);
+      return ensureTwoParagraphSuggestion(suggestion.text);
     }
-  }, [groqApiKey, directionalSemantics]);
+  }, [directionalSemantics]);
 
   const withNaturalSuggestionText = (suggestion) => {
     if (!suggestion) return null;
@@ -6483,17 +5669,16 @@ Return only 2 paragraphs: first problem, second solution.`;
   };
 
   useEffect(() => {
-    if (!groqApiKey) return;
-
     const pending = [];
+    const inFlightSuggestions = metricSuggestionInFlightRef.current;
 
     const collectSuggestion = (suggestion) => {
       if (!suggestion) return;
       const key = buildSuggestionCacheKey(suggestion);
       if (!key) return;
       if (metricSuggestionTextMap[key]) return;
-      if (metricSuggestionInFlightRef.current.has(key)) return;
-      metricSuggestionInFlightRef.current.add(key);
+      if (inFlightSuggestions.has(key)) return;
+      inFlightSuggestions.add(key);
       pending.push({ key, suggestion });
     };
 
@@ -6544,14 +5729,30 @@ Return only 2 paragraphs: first problem, second solution.`;
       setMetricSuggestionLoadingMap((prev) => ({ ...prev, [key]: true }));
     });
 
-    pending.forEach(async ({ key, suggestion }) => {
-      const naturalText = await generateNaturalSuggestionText(suggestion);
-      setMetricSuggestionTextMap((prev) => ({ ...prev, [key]: naturalText }));
-      setMetricSuggestionLoadingMap((prev) => ({ ...prev, [key]: false }));
-      metricSuggestionInFlightRef.current.delete(key);
-    });
+    let cancelled = false;
+    const generatePendingSuggestions = async () => {
+      for (let index = 0; index < pending.length && !cancelled; index += 1) {
+        const { key, suggestion } = pending[index];
+        try {
+          const text = await generateNaturalSuggestionText(suggestion);
+          if (!cancelled) {
+            setMetricSuggestionTextMap((prev) => ({ ...prev, [key]: text }));
+          }
+        } finally {
+          inFlightSuggestions.delete(key);
+          if (!cancelled) {
+            setMetricSuggestionLoadingMap((prev) => ({ ...prev, [key]: false }));
+          }
+        }
+      }
+    };
+
+    generatePendingSuggestions();
+    return () => {
+      cancelled = true;
+      pending.forEach(({ key }) => inFlightSuggestions.delete(key));
+    };
   }, [
-    groqApiKey,
     upperBodyMetrics,
     lowerBodyMetrics,
     allFramesUpperMetrics,
@@ -6737,7 +5938,7 @@ Return only 2 paragraphs: first problem, second solution.`;
           overflow: "visible"
         }}
       >
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", fontSize: "15px", gap: "8px", minWidth: 0 }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", fontSize: "18px", gap: "8px", minWidth: 0 }}>
           <span style={{ fontWeight: 600, display: "flex", alignItems: "center", gap: "6px", minWidth: 0, flex: 1 }}>
             {param.label}
             {description && (
@@ -6766,30 +5967,30 @@ Return only 2 paragraphs: first problem, second solution.`;
             )}
           </span>
           <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-start", gap: "2px", fontWeight: 700, color: borderColor, whiteSpace: "nowrap", flexShrink: 0, textAlign: "left" }}>
-            <div style={{ fontSize: "15px" }}>{grade}</div>
-            <div style={{ fontSize: "14px", opacity: 0.92 }}>{value}</div>
+            <div style={{ fontSize: "18px" }}>{grade}</div>
+            <div style={{ fontSize: "17px", opacity: 0.92 }}>{value}</div>
           </div>
         </div>
         <div style={{ display: "flex", justifyContent: "flex-end", alignItems: "center", gap: "6px", fontWeight: 600, color: borderColor, whiteSpace: "nowrap", flexShrink: 0 }}>
           <button
-              onClick={(e) => {
-                e.stopPropagation();
-                if (onEdit) onEdit();
-              }}
-              style={{
-                background: "rgba(59, 130, 246, 0.2)",
-                border: "1px solid rgba(59, 130, 246, 0.45)",
-                borderRadius: "6px",
-                padding: "4px 6px",
-                cursor: "pointer",
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "center"
-              }}
-              title="Edit metric"
-            >
-              <Pencil size={13} color="#93c5fd" />
-            </button>
+            onClick={(e) => {
+              e.stopPropagation();
+              if (onEdit) onEdit();
+            }}
+            style={{
+              background: "rgba(59, 130, 246, 0.2)",
+              border: "1px solid rgba(59, 130, 246, 0.45)",
+              borderRadius: "6px",
+              padding: "4px 6px",
+              cursor: "pointer",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center"
+            }}
+            title="Edit metric"
+          >
+            <Pencil size={13} color="#93c5fd" />
+          </button>
         </div>
         <TrendMini
           data={series}
@@ -6913,121 +6114,6 @@ Return only 2 paragraphs: first problem, second solution.`;
     );
   };
 
-  const LOWER_BODY_CONFIG = [
-    {
-      key: "stanceWidth",
-      label: "Stance Width",
-      unit: "m",
-      classifyKey: "stanceWidth",
-      descriptionKey: "stanceWidth"
-    },
-    {
-      key: "strideLength",
-      label: "Stride Length",
-      unit: "m",
-      classifyKey: "strideLength",
-      descriptionKey: "strideLength"
-    },
-    {
-      key: "frontKneeAngle",
-      label: "Front Knee Angle",
-      unit: "°",
-      classifyKey: "frontKneeAngle",
-      descriptionKey: "frontKneeAngle"
-    },
-    {
-      key: "frontFootOrientation",
-      label: "Front Foot Orientation",
-      unit: "°",
-      classifyKey: "frontFootOrientation",
-      descriptionKey: "frontFootOrientation"
-    },
-    {
-      key: "hipRotation",
-      label: "Hip Rotation",
-      unit: "°",
-      classifyKey: "hipRotation",
-      descriptionKey: "hipRotation"
-    }
-  ];
-
-  const UPPER_BODY_CONFIG = [
-    {
-      key: "trunkInclination",
-      label: "Trunk Inclination",
-      unit: "°",
-      classifyKey: "trunkInclination",
-      descriptionKey: "trunkInclination"
-    },
-    {
-      key: "shoulderRotation",
-      label: "Shoulder Rotation",
-      unit: "°",
-      classifyKey: "shoulderRotation",
-      descriptionKey: "shoulderRotation"
-    },
-    {
-      key: "frontElbowAngle",
-      label: "Front Elbow Angle",
-      unit: "°",
-      classifyKey: "frontElbowAngle",
-      descriptionKey: "frontElbowAngle"
-    },
-    {
-      key: "headPosition",
-      label: "Head Position (relative)",
-      unit: "m",
-      classifyKey: "headPosition",
-      descriptionKey: "headPosition"
-    }
-  ];
-
-  // Skeleton points for the stretched display in the Add Metric dialog
-  const SKELETON_DISPLAY_POINTS = {
-    Head: { x: 100, y: 20, label: "Head" },
-    Neck: { x: 100, y: 45, label: "Neck" },
-    Spine3: { x: 100, y: 70, label: "Upper Spine" },
-    Spine2: { x: 100, y: 95, label: "Mid Spine" },
-    Spine1: { x: 100, y: 120, label: "Lower Spine" },
-    Pelvis: { x: 100, y: 145, label: "Pelvis" },
-    L_Shoulder: { x: 50, y: 60, label: "L Shoulder" },
-    L_Elbow: { x: 25, y: 90, label: "L Elbow" },
-    L_Wrist: { x: 10, y: 120, label: "L Wrist" },
-    R_Shoulder: { x: 150, y: 60, label: "R Shoulder" },
-    R_Elbow: { x: 175, y: 90, label: "R Elbow" },
-    R_Wrist: { x: 190, y: 120, label: "R Wrist" },
-    L_Hip: { x: 70, y: 155, label: "L Hip" },
-    L_Knee: { x: 60, y: 210, label: "L Knee" },
-    L_Ankle: { x: 50, y: 265, label: "L Ankle" },
-    L_Foot: { x: 40, y: 285, label: "L Foot" },
-    R_Hip: { x: 130, y: 155, label: "R Hip" },
-    R_Knee: { x: 140, y: 210, label: "R Knee" },
-    R_Ankle: { x: 150, y: 265, label: "R Ankle" },
-    R_Foot: { x: 160, y: 285, label: "R Foot" }
-  };
-
-  const SKELETON_DISPLAY_BONES = [
-    ["Head", "Neck"],
-    ["Neck", "Spine3"],
-    ["Spine3", "Spine2"],
-    ["Spine2", "Spine1"],
-    ["Spine1", "Pelvis"],
-    ["Spine3", "L_Shoulder"],
-    ["L_Shoulder", "L_Elbow"],
-    ["L_Elbow", "L_Wrist"],
-    ["Spine3", "R_Shoulder"],
-    ["R_Shoulder", "R_Elbow"],
-    ["R_Elbow", "R_Wrist"],
-    ["Pelvis", "L_Hip"],
-    ["L_Hip", "L_Knee"],
-    ["L_Knee", "L_Ankle"],
-    ["L_Ankle", "L_Foot"],
-    ["Pelvis", "R_Hip"],
-    ["R_Hip", "R_Knee"],
-    ["R_Knee", "R_Ankle"],
-    ["R_Ankle", "R_Foot"]
-  ];
-
   const closeAddMetricDialog = () => {
     setIsAddMetricDialogOpen(false);
     setEditingMetricContext(null);
@@ -7126,13 +6212,13 @@ Return only 2 paragraphs: first problem, second solution.`;
     const selectedPoints = Array.isArray(metric.pointNames) && metric.pointNames.length > 0
       ? metric.pointNames
       : (Array.isArray(metric.selectedPoints)
-          ? metric.selectedPoints
-              .map((idx) => {
-                const found = Object.entries(majorKeypoints).find(([, value]) => value === idx);
-                return found ? found[0] : null;
-              })
-              .filter(Boolean)
-          : []);
+        ? metric.selectedPoints
+          .map((idx) => {
+            const found = Object.entries(majorKeypoints).find(([, value]) => value === idx);
+            return found ? found[0] : null;
+          })
+          .filter(Boolean)
+        : []);
 
     setAddMetricTarget(target);
     setEditingMetricContext({ key: metric.key, target });
@@ -7153,7 +6239,7 @@ Return only 2 paragraphs: first problem, second solution.`;
     setNewMetricData((prev) => {
       const currentSelected = [...prev.selectedPoints];
       const existingIndex = currentSelected.indexOf(pointKey);
-      
+
       if (existingIndex !== -1) {
         // Deselect if already selected
         currentSelected.splice(existingIndex, 1);
@@ -7161,7 +6247,7 @@ Return only 2 paragraphs: first problem, second solution.`;
         // Add if we haven't reached the limit
         currentSelected.push(pointKey);
       }
-      
+
       return { ...prev, selectedPoints: currentSelected };
     });
   };
@@ -7170,201 +6256,15 @@ Return only 2 paragraphs: first problem, second solution.`;
     setNewMetricData((prev) => {
       const currentPhases = [...prev.phases];
       const existingIndex = currentPhases.indexOf(phase);
-      
+
       if (existingIndex !== -1) {
         currentPhases.splice(existingIndex, 1);
       } else {
         currentPhases.push(phase);
       }
-      
+
       return { ...prev, phases: currentPhases };
     });
-  };
-
-  const normalizeCustomRangeBoundaries = (boundaries, metricType, preferredDirection = null) => {
-    const domain = getCustomMetricDomain(metricType);
-    const step = domain.step;
-    const decimals = domain.decimals;
-    const minGap = Math.max(step, 10 ** (-decimals));
-    const clamp = (value) => Math.max(domain.min, Math.min(domain.max, value));
-
-    const detectDirection = (values) => {
-      for (let i = 1; i < values.length; i += 1) {
-        const delta = Number(values[i]) - Number(values[i - 1]);
-        if (delta > 0) return "asc";
-        if (delta < 0) return "desc";
-      }
-      return "asc";
-    };
-
-    const direction = preferredDirection === "desc" || preferredDirection === "asc"
-      ? preferredDirection
-      : detectDirection(boundaries);
-    const next = boundaries.map((value) => clamp(Number(value)));
-
-    if (direction === "desc") {
-      if (next[0] < domain.min + 4 * minGap) {
-        next[0] = domain.min + 4 * minGap;
-      }
-
-      for (let i = 1; i < next.length; i += 1) {
-        next[i] = Math.min(next[i], next[i - 1] - minGap);
-      }
-
-      if (next[4] < domain.min) {
-        next[4] = domain.min;
-        for (let i = 3; i >= 0; i -= 1) {
-          next[i] = Math.max(next[i], next[i + 1] + minGap);
-        }
-      }
-
-      if (next[0] > domain.max) {
-        next[0] = domain.max;
-        for (let i = 1; i < next.length; i += 1) {
-          next[i] = Math.min(next[i], next[i - 1] - minGap);
-        }
-      }
-    } else {
-      if (next[0] > domain.max - 4 * minGap) {
-        next[0] = domain.max - 4 * minGap;
-      }
-
-      for (let i = 1; i < next.length; i += 1) {
-        next[i] = Math.max(next[i], next[i - 1] + minGap);
-      }
-
-      if (next[4] > domain.max) {
-        next[4] = domain.max;
-        for (let i = 3; i >= 0; i -= 1) {
-          next[i] = Math.min(next[i], next[i + 1] - minGap);
-        }
-      }
-
-      if (next[0] < domain.min) {
-        next[0] = domain.min;
-        for (let i = 1; i < next.length; i += 1) {
-          next[i] = Math.max(next[i], next[i - 1] + minGap);
-        }
-      }
-    }
-
-    return next.map((value) => Number(value.toFixed(decimals)));
-  };
-
-  const inferGradeOrderFromRanges = (ranges, fallbackOrder = ["elite", "great", "good", "average"]) => {
-    const scores = fallbackOrder.map((key, idx) => {
-      const min = Number(ranges?.[key]?.min);
-      const max = Number(ranges?.[key]?.max);
-      if (!Number.isFinite(min) || !Number.isFinite(max)) {
-        return { key, center: Number.POSITIVE_INFINITY, idx };
-      }
-      return { key, center: (Math.min(min, max) + Math.max(min, max)) / 2, idx };
-    });
-
-    const finiteCount = scores.filter((entry) => Number.isFinite(entry.center)).length;
-    if (finiteCount < 2) return [...fallbackOrder];
-
-    return [...scores]
-      .sort((a, b) => {
-        if (a.center !== b.center) return a.center - b.center;
-        return a.idx - b.idx;
-      })
-      .map((entry) => entry.key);
-  };
-
-  const rangesToBoundarySliders = (ranges, metricType) => {
-    const defaults = getDefaultCustomMetricRanges(metricType);
-    const defaultOrder = ["elite", "great", "good", "average"];
-    const inferredOrder = inferGradeOrderFromRanges(ranges, defaultOrder);
-    const gradeOrderRaw = Array.isArray(ranges?.gradeOrder) ? ranges.gradeOrder : inferredOrder;
-    const gradeOrder = gradeOrderRaw
-      .map((key) => (typeof key === "string" ? key.toLowerCase() : ""))
-      .filter((key, idx, arr) => defaultOrder.includes(key) && arr.indexOf(key) === idx);
-    defaultOrder.forEach((key) => {
-      if (!gradeOrder.includes(key)) gradeOrder.push(key);
-    });
-
-    const direction = ranges?.direction === "desc" ? "desc" : "asc";
-    const segment = (idx) => {
-      const key = gradeOrder[idx];
-      return ranges?.[key] || defaults[key];
-    };
-
-    const raw = direction === "desc"
-      ? [
-          Number(segment(0)?.max),
-          Number(segment(0)?.min),
-          Number(segment(1)?.min),
-          Number(segment(2)?.min),
-          Number(segment(3)?.min)
-        ]
-      : [
-          Number(segment(0)?.min),
-          Number(segment(0)?.max),
-          Number(segment(1)?.max),
-          Number(segment(2)?.max),
-          Number(segment(3)?.max)
-        ];
-    const fallback = direction === "desc"
-      ? [
-          Number(defaults[gradeOrder[0]].max),
-          Number(defaults[gradeOrder[0]].min),
-          Number(defaults[gradeOrder[1]].min),
-          Number(defaults[gradeOrder[2]].min),
-          Number(defaults[gradeOrder[3]].min)
-        ]
-      : [
-          Number(defaults[gradeOrder[0]].min),
-          Number(defaults[gradeOrder[0]].max),
-          Number(defaults[gradeOrder[1]].max),
-          Number(defaults[gradeOrder[2]].max),
-          Number(defaults[gradeOrder[3]].max)
-        ];
-    const seeded = raw.map((value, idx) => (Number.isFinite(value) ? value : fallback[idx]));
-    return normalizeCustomRangeBoundaries(seeded, metricType, direction);
-  };
-
-  const boundarySlidersToRanges = (boundaries, previousRanges, metricType) => {
-    const domain = getCustomMetricDomain(metricType);
-    const defaultOrder = ["elite", "great", "good", "average"];
-    const inferredOrder = inferGradeOrderFromRanges(previousRanges, defaultOrder);
-    const previousOrderRaw = Array.isArray(previousRanges?.gradeOrder) ? previousRanges.gradeOrder : inferredOrder;
-    const gradeOrder = previousOrderRaw
-      .map((key) => (typeof key === "string" ? key.toLowerCase() : ""))
-      .filter((key, idx, arr) => defaultOrder.includes(key) && arr.indexOf(key) === idx);
-    defaultOrder.forEach((key) => {
-      if (!gradeOrder.includes(key)) gradeOrder.push(key);
-    });
-
-    const preferredDirection = previousRanges?.direction === "desc" ? "desc" : "asc";
-    const normalized = normalizeCustomRangeBoundaries(boundaries, metricType, preferredDirection);
-    const detectDirection = (values) => {
-      for (let i = 1; i < values.length; i += 1) {
-        const delta = Number(values[i]) - Number(values[i - 1]);
-        if (delta > 0) return "asc";
-        if (delta < 0) return "desc";
-      }
-      return preferredDirection;
-    };
-    const direction = detectDirection(normalized);
-    const [b0, b1, b2, b3, b4] = normalized;
-    const asRange = (a, b) => ({ min: Math.min(a, b), max: Math.max(a, b) });
-    const segments = [asRange(b0, b1), asRange(b1, b2), asRange(b2, b3), asRange(b3, b4)];
-    return {
-      ...(previousRanges || {}),
-      minLimit: domain.min,
-      maxLimit: domain.max,
-      direction,
-      gradeOrder,
-      elite: { ...(previousRanges?.elite || {}) },
-      great: { ...(previousRanges?.great || {}) },
-      good: { ...(previousRanges?.good || {}) },
-      average: { ...(previousRanges?.average || {}) },
-      [gradeOrder[0]]: { ...(previousRanges?.[gradeOrder[0]] || {}), ...segments[0] },
-      [gradeOrder[1]]: { ...(previousRanges?.[gradeOrder[1]] || {}), ...segments[1] },
-      [gradeOrder[2]]: { ...(previousRanges?.[gradeOrder[2]] || {}), ...segments[2] },
-      [gradeOrder[3]]: { ...(previousRanges?.[gradeOrder[3]] || {}), ...segments[3] }
-    };
   };
 
   const updateCustomGradeOrderAt = (slotIndex, gradeKey) => {
@@ -7447,51 +6347,11 @@ Return only 2 paragraphs: first problem, second solution.`;
     };
   }, [activeCustomRangeHandle]);
 
-  const validateCustomMetricRanges = (ranges) => {
-    const metricType = newMetricData.type === "distance" ? "distance" : "angle";
-    const domain = getCustomMetricDomain(metricType);
-    const minLimit = domain.min;
-    const maxLimit = domain.max;
-
-    const boundaries = rangesToBoundarySliders(ranges, metricType);
-    if (!Array.isArray(boundaries) || boundaries.length !== 5) {
-      return "Please set 4 grade sliders and a right-side poor cutoff slider.";
-    }
-
-    let direction = "asc";
-    for (let i = 1; i < boundaries.length; i += 1) {
-      const delta = Number(boundaries[i]) - Number(boundaries[i - 1]);
-      if (delta > 0) {
-        direction = "asc";
-        break;
-      }
-      if (delta < 0) {
-        direction = "desc";
-        break;
-      }
-    }
-
-    for (let i = 0; i < boundaries.length; i += 1) {
-      const value = Number(boundaries[i]);
-      if (!Number.isFinite(value)) {
-        return "All range boundaries must be numeric values.";
-      }
-      if (value < minLimit || value > maxLimit) {
-        return "Range boundaries must stay within the allowed metric domain.";
-      }
-      if (i > 0) {
-        const prev = Number(boundaries[i - 1]);
-        if (direction === "asc" && value <= prev) {
-          return "Each slider must keep a consistent order. Use Reverse Grade Order to flip it.";
-        }
-        if (direction === "desc" && value >= prev) {
-          return "Each slider must keep a consistent order. Use Reverse Grade Order to flip it.";
-        }
-      }
-    }
-
-    return "";
-  };
+  // Range validation lives in ./analysis/customMetrics; bind the metric type
+  // currently selected in the dialog.
+  const validateCustomMetricRanges = (ranges) => (
+    validateCustomRangesForType(ranges, newMetricData.type)
+  );
 
   const handleAddMetricSave = () => {
     if (!newMetricData.name.trim()) return;
@@ -7575,55 +6435,6 @@ Return only 2 paragraphs: first problem, second solution.`;
     }
   };
 
-  const computeCustomMetricValue = (metric, joints) => {
-    if (!joints || !metric.selectedPoints || metric.selectedPoints.length === 0) return null;
-
-    const points = metric.selectedPoints.map((idx) => joints[idx]);
-    if (points.some((p) => !p)) return null;
-
-    if (metric.type === "distance" && points.length >= 2) {
-      const [p1, p2] = points;
-      const dx = p2[0] - p1[0];
-      const dy = p2[1] - p1[1];
-      const dz = p2[2] - p1[2];
-      return Math.sqrt(dx * dx + dy * dy + dz * dz);
-    }
-
-    if (metric.type === "angle" && points.length >= 3) {
-      const [p1, p2, p3] = points;
-      const v1 = [p1[0] - p2[0], p1[1] - p2[1], p1[2] - p2[2]];
-      const v2 = [p3[0] - p2[0], p3[1] - p2[1], p3[2] - p2[2]];
-      const dot = v1[0] * v2[0] + v1[1] * v2[1] + v1[2] * v2[2];
-      const mag1 = Math.sqrt(v1[0] * v1[0] + v1[1] * v1[1] + v1[2] * v1[2]);
-      const mag2 = Math.sqrt(v2[0] * v2[0] + v2[1] * v2[1] + v2[2] * v2[2]);
-      if (mag1 === 0 || mag2 === 0) return null;
-      const cosAngle = Math.max(-1, Math.min(1, dot / (mag1 * mag2)));
-      return (Math.acos(cosAngle) * 180) / Math.PI;
-    }
-
-    return null;
-  };
-
-  const classifyCustomMetric = (metric, value) => {
-    if (value === null || value === undefined) return "Poor";
-    const { ranges } = metric;
-    
-    const inRange = (range, val) => {
-      const min = parseFloat(range.min);
-      const max = parseFloat(range.max);
-      if (isNaN(min) || isNaN(max)) return false;
-      const low = Math.min(min, max);
-      const high = Math.max(min, max);
-      return val >= low && val <= high;
-    };
-
-    if (inRange(ranges.elite, value)) return "Elite";
-    if (inRange(ranges.great, value)) return "Great";
-    if (inRange(ranges.good, value)) return "Good";
-    if (inRange(ranges.average, value)) return "Average";
-    return "Poor";
-  };
-
   const AddMetricCard = ({ onClick }) => (
     <div
       onClick={onClick}
@@ -7661,13 +6472,9 @@ Return only 2 paragraphs: first problem, second solution.`;
   );
 
   // Define which points belong to which body regions
-  const COMMON_POINTS = ["Pelvis", "Spine1", "Spine2", "Spine3"];
-  const UPPER_BODY_POINTS = ["Head", "Neck", "L_Shoulder", "L_Elbow", "L_Wrist", "R_Shoulder", "R_Elbow", "R_Wrist"];
-  const LOWER_BODY_POINTS = ["L_Hip", "L_Knee", "L_Ankle", "L_Foot", "R_Hip", "R_Knee", "R_Ankle", "R_Foot"];
-
   const SkeletonPointSelector = ({ selectedPoints, onPointClick, metricType, bodyRegion }) => {
     const requiredPoints = metricType === "angle" ? 3 : 2;
-    
+
     const isPointEnabled = (pointKey) => {
       if (COMMON_POINTS.includes(pointKey)) return true;
       if (bodyRegion === "upper") {
@@ -7676,7 +6483,7 @@ Return only 2 paragraphs: first problem, second solution.`;
         return LOWER_BODY_POINTS.includes(pointKey);
       }
     };
-    
+
     return (
       <div style={{ position: "relative", width: "200px", height: "320px", background: "#0a0a0a", borderRadius: "8px", margin: "0 auto" }}>
         <svg width="200" height="320" viewBox="0 0 200 320">
@@ -7698,7 +6505,7 @@ Return only 2 paragraphs: first problem, second solution.`;
               />
             );
           })}
-          
+
           {/* Draw connection lines between selected points */}
           {selectedPoints.length >= 2 && selectedPoints.map((point, idx) => {
             if (idx === 0) return null;
@@ -7717,13 +6524,13 @@ Return only 2 paragraphs: first problem, second solution.`;
               />
             );
           })}
-          
+
           {/* Draw joints */}
           {Object.entries(SKELETON_DISPLAY_POINTS).map(([key, point]) => {
             const isSelected = selectedPoints.includes(key);
             const selectionIndex = selectedPoints.indexOf(key);
             const enabled = isPointEnabled(key);
-            
+
             return (
               <g key={key}>
                 <circle
@@ -7742,7 +6549,7 @@ Return only 2 paragraphs: first problem, second solution.`;
                     y={point.y + 4}
                     textAnchor="middle"
                     fill="#000"
-                    fontSize="12"
+                    fontSize="17"
                     fontWeight="bold"
                     style={{ pointerEvents: "none" }}
                   >
@@ -7753,15 +6560,15 @@ Return only 2 paragraphs: first problem, second solution.`;
             );
           })}
         </svg>
-        
-        <div style={{ 
-          position: "absolute", 
-          bottom: "8px", 
-          left: "0", 
-          right: "0", 
-          textAlign: "center", 
-          fontSize: "13px", 
-          color: "#888" 
+
+        <div style={{
+          position: "absolute",
+          bottom: "8px",
+          left: "0",
+          right: "0",
+          textAlign: "center",
+          fontSize: "18px",
+          color: "#888"
         }}>
           Select {requiredPoints} points ({selectedPoints.length}/{requiredPoints})
         </div>
@@ -7777,10 +6584,10 @@ Return only 2 paragraphs: first problem, second solution.`;
     ];
 
     return (
-      <div style={{ 
-        display: "flex", 
-        border: "1px solid #3a3a3a", 
-        borderRadius: "8px", 
+      <div style={{
+        display: "flex",
+        border: "1px solid #3a3a3a",
+        borderRadius: "8px",
         overflow: "hidden",
         background: "#0e0e0e"
       }}>
@@ -7794,9 +6601,9 @@ Return only 2 paragraphs: first problem, second solution.`;
                 flex: 1,
                 padding: "14px 10px",
                 textAlign: "center",
-                fontSize: "13px",
+                fontSize: "18px",
                 fontWeight: isSelected ? 600 : 400,
-                color: isSelected ? "#000" : "#aaa",
+                color: isSelected ? "#000" : "#ffffff",
                 background: isSelected ? "#1aff8c" : "transparent",
                 cursor: "pointer",
                 transition: "all 0.2s ease",
@@ -7901,44 +6708,44 @@ Return only 2 paragraphs: first problem, second solution.`;
         </div>
 
         <div style={{ display: "flex", justifyContent: "flex-end", alignItems: "center", gap: "6px", fontWeight: 600, color: borderColor, whiteSpace: "nowrap", flexShrink: 0 }}>
-            <button
-              onClick={(e) => {
-                e.stopPropagation();
-                if (onEdit) onEdit(metric, target);
-              }}
-              style={{
-                background: "rgba(59, 130, 246, 0.2)",
-                border: "1px solid rgba(59, 130, 246, 0.45)",
-                borderRadius: "6px",
-                padding: "4px 6px",
-                cursor: "pointer",
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "center"
-              }}
-              title="Edit metric"
-            >
-              <Pencil size={13} color="#93c5fd" />
-            </button>
-            <button
-              onClick={(e) => {
-                e.stopPropagation();
-                onDelete(metric.key, target);
-              }}
-              style={{
-                background: "rgba(255, 92, 92, 0.2)",
-                border: "1px solid rgba(255, 92, 92, 0.4)",
-                borderRadius: "6px",
-                padding: "4px 6px",
-                cursor: "pointer",
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "center"
-              }}
-              title="Delete metric"
-            >
-              <Trash2 size={14} color="#ff5c5c" />
-            </button>
+          <button
+            onClick={(e) => {
+              e.stopPropagation();
+              if (onEdit) onEdit(metric, target);
+            }}
+            style={{
+              background: "rgba(59, 130, 246, 0.2)",
+              border: "1px solid rgba(59, 130, 246, 0.45)",
+              borderRadius: "6px",
+              padding: "4px 6px",
+              cursor: "pointer",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center"
+            }}
+            title="Edit metric"
+          >
+            <Pencil size={13} color="#93c5fd" />
+          </button>
+          <button
+            onClick={(e) => {
+              e.stopPropagation();
+              onDelete(metric.key, target);
+            }}
+            style={{
+              background: "rgba(255, 92, 92, 0.2)",
+              border: "1px solid rgba(255, 92, 92, 0.4)",
+              borderRadius: "6px",
+              padding: "4px 6px",
+              cursor: "pointer",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center"
+            }}
+            title="Delete metric"
+          >
+            <Trash2 size={14} color="#ff5c5c" />
+          </button>
         </div>
 
         <TrendMini
@@ -8067,7 +6874,7 @@ Return only 2 paragraphs: first problem, second solution.`;
     );
   };
 
-  
+
 
   const isBodyInfoMissing = !heightCm || !weightKg;
   const isBuiltInMetricEdit = Boolean(editingMetricContext?.isBuiltIn);
@@ -8139,26 +6946,163 @@ Return only 2 paragraphs: first problem, second solution.`;
         <h1 style={{ margin: 0 }}>PoseForge</h1>
       </div>
 
+      {isExampleDialogOpen && (
+        <div
+          style={{
+            position: "fixed",
+            inset: 0,
+            background: "rgba(0, 0, 0, 0.82)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            zIndex: 1000,
+            padding: "24px"
+          }}
+        >
+          <div style={{
+            background: "#131313",
+            border: "2px solid #2f3a33",
+            borderRadius: "16px",
+            padding: "24px",
+            width: "min(880px, 100%)",
+            maxHeight: "86vh",
+            overflowY: "auto",
+            boxShadow: "0 24px 60px rgba(0, 0, 0, 0.6)"
+          }}>
+            <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: "16px" }}>
+              <div>
+                <h2 style={{ margin: 0, fontSize: "24px" }}>Choose an example</h2>
+                <p style={{ margin: "6px 0 0 0", color: "#9fb0a6", fontSize: "14px" }}>
+                  Pre-saved pose captures. Picking one applies its settings and loads every frame.
+                </p>
+              </div>
+              {activeExample && (
+                <button
+                  onClick={() => setIsExampleDialogOpen(false)}
+                  title="Close"
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    width: "34px",
+                    height: "34px",
+                    borderRadius: "50%",
+                    background: "#222",
+                    color: "#b7ff9a",
+                    border: "1px solid #333",
+                    cursor: "pointer",
+                    flexShrink: 0
+                  }}
+                >
+                  <X size={18} />
+                </button>
+              )}
+            </div>
+
+            {exampleError && (
+              <div style={{
+                marginTop: "16px",
+                padding: "10px 12px",
+                borderRadius: "8px",
+                background: "#2a1414",
+                border: "1px solid #4d2020",
+                color: "#ff9b9b",
+                fontSize: "13px"
+              }}>
+                {exampleError}
+              </div>
+            )}
+
+            {isCatalogLoading ? (
+              <div style={{ marginTop: "24px", display: "flex", alignItems: "center", gap: "10px", color: "#9fb0a6" }}>
+                <Loader2 size={18} style={{ animation: "spin 1s linear infinite" }} /> Loading examples...
+              </div>
+            ) : (
+              <div style={{
+                marginTop: "20px",
+                display: "grid",
+                gridTemplateColumns: "repeat(auto-fill, minmax(240px, 1fr))",
+                gap: "16px"
+              }}>
+                {exampleCatalog.map((clip) => {
+                  const isActive = activeExample?.id === clip.id;
+                  return (
+                    <button
+                      key={clip.id}
+                      onClick={() => applyExampleClip(clip)}
+                      style={{
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: "10px",
+                        padding: "0",
+                        textAlign: "left",
+                        background: "#0e0e0e",
+                        border: isActive ? "2px solid #1aff8c" : "1px solid #2b2b2b",
+                        borderRadius: "12px",
+                        overflow: "hidden",
+                        cursor: "pointer",
+                        color: "#e8e8e8"
+                      }}
+                    >
+                      <div style={{
+                        width: "100%",
+                        aspectRatio: "16 / 10",
+                        background: "#000",
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        overflow: "hidden"
+                      }}>
+                        <img
+                          src={exampleThumbnailUrl(clip)}
+                          alt={`${clip.label} final frame`}
+                          style={{ width: "100%", height: "100%", objectFit: "cover" }}
+                        />
+                      </div>
+                      <div style={{ padding: "0 12px 14px 12px", display: "flex", flexDirection: "column", gap: "6px" }}>
+                        <div style={{ fontWeight: 700, fontSize: "16px", color: "#b7ff9a" }}>{clip.label}</div>
+                        <div style={{ fontSize: "13px", color: "#9fb0a6" }}>
+                          {clip.shot} · {clip.view} view · {clip.handedness} handed
+                        </div>
+                        <div style={{ fontSize: "12px", color: "#7f8c84" }}>
+                          {clip.frameCount} frames · {clip.heightCm} cm · {clip.weightKg} kg
+                        </div>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       <div style={{ display: "grid", gridTemplateColumns: "320px 1fr 1fr", gap: "14px", flexShrink: 0 }}>
         <div style={{ background: "#1a1a1a", border: "2px solid #333", borderRadius: "12px", padding: "20px", display: "flex", flexDirection: "column", gap: "12px" }}>
           <h2 style={{ margin: 0, fontSize: "24px" }}>Video Details</h2>
 
           <button
-            onClick={() => fileInputRef.current?.click()}
-            disabled={isUploading}
+            onClick={() => setIsExampleDialogOpen(true)}
             style={{
               padding: "12px",
-              background: isUploading ? "#444" : "linear-gradient(135deg, #1aff8c, #b7ff9a)",
-              color: isUploading ? "#999" : "#000",
+              background: "linear-gradient(135deg, #1aff8c, #b7ff9a)",
+              color: "#000",
               border: "none",
               borderRadius: "8px",
               fontWeight: 700,
-              cursor: isUploading ? "not-allowed" : "pointer",
+              cursor: "pointer",
               fontSize: "16px"
             }}
           >
-            {isUploading ? "Processing..." : "Upload Video"}
+            Upload Video
           </button>
+          {activeExample && (
+            <div style={{ fontSize: "13px", color: "#9fb0a6" }}>
+              Example: <span style={{ color: "#b7ff9a", fontWeight: 600 }}>{activeExample.label}</span>
+            </div>
+          )}
+
+          {/* Video upload is disabled while the app runs on pre-saved examples.
           <input
             ref={fileInputRef}
             type="file"
@@ -8166,6 +7110,7 @@ Return only 2 paragraphs: first problem, second solution.`;
             hidden
             onChange={handleVideoUpload}
           />
+          */}
 
           {people.length > 0 && (
             <>
@@ -8315,7 +7260,7 @@ Return only 2 paragraphs: first problem, second solution.`;
               borderRadius: "12px"
             }}>
               <div style={{ fontSize: "24px", marginBottom: "20px" }}>
-                Loading Frames... 
+                Loading Frames...
               </div>
               <div style={{
                 width: "300px",
@@ -8337,32 +7282,95 @@ Return only 2 paragraphs: first problem, second solution.`;
             </div>
           )}
           <div style={{ display: "flex", gap: "15px", marginTop: "8px" }}>
-            <div style={{ flex: 1, height: "300px", borderRadius: "8px", background: "#000", display: "flex", alignItems: "center", justifyContent: "center", overflow: "hidden" }}>
+            <div style={{ flex: 1, height: "300px", borderRadius: "8px", background: "#000", display: "flex", alignItems: "center", justifyContent: "center", overflow: "hidden", position: "relative" }}>
               {frameViewerReady && frameImage ? (
-                <img src={frameImage} alt="Frame" style={{ width: "100%", height: "300px", objectFit: "contain", borderRadius: "8px", background: "#000" }} />
+                <>
+                  <img
+                    ref={frameViewerImageRef}
+                    src={frameImage}
+                    alt="Frame"
+                    onLoad={(event) => {
+                      setFrameImageRenderVersion((v) => v + 1);
+                      runPoseDetectionOnCurrentFrame(event.currentTarget, currentFrameIndex);
+                    }}
+                    style={{ width: "100%", height: "300px", objectFit: "contain", borderRadius: "8px", background: "#000" }}
+                  />
+                  <canvas
+                    ref={frameViewerOverlayRef}
+                    style={{
+                      position: "absolute",
+                      inset: 0,
+                      width: "100%",
+                      height: "100%",
+                      pointerEvents: "none",
+                      opacity: showOverlay ? 1 : 0
+                    }}
+                  />
+                  {isPoseDetecting && (
+                    <div style={{
+                      position: "absolute",
+                      bottom: "8px",
+                      left: "8px",
+                      padding: "4px 10px",
+                      background: "rgba(0,0,0,0.7)",
+                      color: "#1aff8c",
+                      borderRadius: "4px",
+                      fontSize: "11px",
+                      fontWeight: 600,
+                      display: "flex",
+                      alignItems: "center",
+                      gap: "6px",
+                      zIndex: 10
+                    }}>
+                      <Loader2 size={12} style={{ animation: "spin 1s linear infinite" }} />
+                      Detecting pose…
+                    </div>
+                  )}
+                  <button
+                    onClick={() => setShowOverlay(!showOverlay)}
+                    title={showOverlay ? "Hide overlay" : "Show overlay"}
+                    style={{
+                      position: "absolute",
+                      top: "8px",
+                      right: "8px",
+                      padding: "6px 10px",
+                      background: showOverlay ? "#1aff8c" : "#444",
+                      color: showOverlay ? "#000" : "#fff",
+                      border: "none",
+                      borderRadius: "4px",
+                      cursor: "pointer",
+                      fontSize: "12px",
+                      fontWeight: 600,
+                      zIndex: 10,
+                      transition: "all 0.2s ease"
+                    }}
+                  >
+                    {showOverlay ? "Hide" : "Show"}
+                  </button>
+                </>
               ) : (
                 <div style={{ color: "#888", fontSize: "14px" }}>Loading frames and models...</div>
               )}
             </div>
-            
+
             <div style={{ display: "flex", flexDirection: "column", gap: "8px", justifyContent: "center", visibility: frameViewerReady ? "visible" : "hidden" }}>
-              <button 
-                onClick={() => setCurrentFrameIndex(0)} 
+              <button
+                onClick={() => setCurrentFrameIndex(0)}
                 title="Go to start"
                 style={{ padding: "10px 14px", background: "#444", color: "#fff", border: "none", borderRadius: "6px", cursor: "pointer", fontSize: "16px", lineHeight: "1" }}
               >
                 ⏮
               </button>
-              
-              <button 
-                onClick={() => setCurrentFrameIndex(Math.max(0, currentFrameIndex - 1))} 
+
+              <button
+                onClick={() => setCurrentFrameIndex(Math.max(0, currentFrameIndex - 1))}
                 title="Previous frame"
                 style={{ padding: "10px 14px", background: "#444", color: "#fff", border: "none", borderRadius: "6px", cursor: "pointer", fontSize: "16px", lineHeight: "1" }}
               >
                 ⏴
               </button>
 
-              <button 
+              <button
                 onClick={() => {
                   if (currentFrameIndex === frames.length - 1) {
                     setCurrentFrameIndex(0);
@@ -8377,16 +7385,16 @@ Return only 2 paragraphs: first problem, second solution.`;
                 {currentFrameIndex === frames.length - 1 ? "↻" : isPlaying ? "⏸" : "▶"}
               </button>
 
-              <button 
-                onClick={() => setCurrentFrameIndex(Math.min(frames.length - 1, currentFrameIndex + 1))} 
+              <button
+                onClick={() => setCurrentFrameIndex(Math.min(frames.length - 1, currentFrameIndex + 1))}
                 title="Next frame"
                 style={{ padding: "10px 14px", background: "#444", color: "#fff", border: "none", borderRadius: "6px", cursor: "pointer", fontSize: "16px", lineHeight: "1" }}
               >
                 ⏵
               </button>
-              
-              <button 
-                onClick={() => setCurrentFrameIndex(frames.length - 1)} 
+
+              <button
+                onClick={() => setCurrentFrameIndex(frames.length - 1)}
                 title="Go to end"
                 style={{ padding: "10px 14px", background: "#444", color: "#fff", border: "none", borderRadius: "6px", cursor: "pointer", fontSize: "16px", lineHeight: "1" }}
               >
@@ -8403,19 +7411,19 @@ Return only 2 paragraphs: first problem, second solution.`;
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
               <h2 style={{ margin: 0 }}>{showingSkeletonView ? "Skeleton" : "3D Mesh"}</h2>
               <div style={{ display: "flex", gap: "8px", alignItems: "center" }}>
-                <button 
+                <button
                   onClick={toggleOriginalSkeleton}
                   title={showOriginalSkeleton ? "Hide original skeleton" : "Show original skeleton"}
-                  style={{ 
+                  style={{
                     display: "flex",
                     alignItems: "center",
                     justifyContent: "center",
-                    padding: "8px", 
-                    background: "#444", 
-                    color: showOriginalSkeleton ? "#1aff8c" : "#999", 
-                    border: "none", 
+                    padding: "8px",
+                    background: "#444",
+                    color: showOriginalSkeleton ? "#1aff8c" : "#999",
+                    border: "none",
                     borderRadius: "50%",
-                    cursor: "pointer", 
+                    cursor: "pointer",
                     transition: "all 0.2s ease",
                     width: "36px",
                     height: "36px"
@@ -8423,8 +7431,8 @@ Return only 2 paragraphs: first problem, second solution.`;
                 >
                   {showOriginalSkeleton ? <Eye size={18} /> : <EyeOff size={18} />}
                 </button>
-                
-                <button 
+
+                <button
                   onClick={() => {
                     sharedRotationQuatRef.current.identity();
                     sharedRotationRef.current = { x: 0, y: 0, z: 0 };
@@ -8446,16 +7454,16 @@ Return only 2 paragraphs: first problem, second solution.`;
                     }
                   }}
                   title="Reset to original position"
-                  style={{ 
+                  style={{
                     display: "flex",
                     alignItems: "center",
                     justifyContent: "center",
-                    padding: "8px", 
-                    background: "#444", 
+                    padding: "8px",
+                    background: "#444",
                     color: "#999",
-                    border: "none", 
+                    border: "none",
                     borderRadius: "50%",
-                    cursor: "pointer", 
+                    cursor: "pointer",
                     transition: "all 0.2s ease",
                     width: "36px",
                     height: "36px"
@@ -8464,20 +7472,20 @@ Return only 2 paragraphs: first problem, second solution.`;
                   <RotateCw size={18} />
                 </button>
 
-                <button 
+                <button
                   onClick={handleUndo}
                   title={`Undo (${undoHistory.length}/${MAX_HISTORY} available)`}
                   disabled={undoHistory.length === 0}
-                  style={{ 
+                  style={{
                     display: "flex",
                     alignItems: "center",
                     justifyContent: "center",
-                    padding: "8px", 
-                    background: "#444", 
+                    padding: "8px",
+                    background: "#444",
                     color: undoHistory.length > 0 ? "#1aff8c" : "#555",
-                    border: "none", 
+                    border: "none",
                     borderRadius: "50%",
-                    cursor: undoHistory.length > 0 ? "pointer" : "not-allowed", 
+                    cursor: undoHistory.length > 0 ? "pointer" : "not-allowed",
                     transition: "all 0.2s ease",
                     width: "36px",
                     height: "36px",
@@ -8487,20 +7495,20 @@ Return only 2 paragraphs: first problem, second solution.`;
                   <Undo2 size={18} />
                 </button>
 
-                <button 
+                <button
                   onClick={handleRedo}
                   title={`Redo (${redoHistory.length}/${MAX_HISTORY} available)`}
                   disabled={redoHistory.length === 0}
-                  style={{ 
+                  style={{
                     display: "flex",
                     alignItems: "center",
                     justifyContent: "center",
-                    padding: "8px", 
-                    background: "#444", 
+                    padding: "8px",
+                    background: "#444",
                     color: redoHistory.length > 0 ? "#1aff8c" : "#555",
-                    border: "none", 
+                    border: "none",
                     borderRadius: "50%",
-                    cursor: redoHistory.length > 0 ? "pointer" : "not-allowed", 
+                    cursor: redoHistory.length > 0 ? "pointer" : "not-allowed",
                     transition: "all 0.2s ease",
                     width: "36px",
                     height: "36px",
@@ -8510,19 +7518,22 @@ Return only 2 paragraphs: first problem, second solution.`;
                   <Redo2 size={18} />
                 </button>
 
-                <button 
+                {/* Skeleton / 3D mesh view toggle (hidden for now; the viewer
+                    stays on the skeleton view). To restore, re-add Repeat2 to
+                    the lucide-react import at the top of this file.
+                <button
                   onClick={() => setShowingSkeletonView(!showingSkeletonView)}
                   title={showingSkeletonView ? "Switch to 3D Mesh view" : "Switch to Skeleton view"}
-                  style={{ 
+                  style={{
                     display: "flex",
                     alignItems: "center",
                     justifyContent: "center",
-                    padding: "8px", 
-                    background: "#444", 
+                    padding: "8px",
+                    background: "#444",
                     color: "#999",
-                    border: "none", 
+                    border: "none",
                     borderRadius: "50%",
-                    cursor: "pointer", 
+                    cursor: "pointer",
                     transition: "all 0.2s ease",
                     width: "36px",
                     height: "36px"
@@ -8530,6 +7541,7 @@ Return only 2 paragraphs: first problem, second solution.`;
                 >
                   <Repeat2 size={18} />
                 </button>
+                */}
               </div>
             </div>
             {movementNotice && (
@@ -8646,7 +7658,7 @@ Return only 2 paragraphs: first problem, second solution.`;
                   userSelect: 'none'
                 }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
-                    <span style={{ color: '#ddd', fontSize: '11px', fontWeight: 700, letterSpacing: '0.3px' }}>⬡ {label}</span>
+                    <span style={{ color: '#ddd', fontSize: '14px', fontWeight: 700, letterSpacing: '0.3px' }}>⬡ {label}</span>
                     <button
                       onClick={() => setSelectedJointPanel(null)}
                       style={{ background: 'transparent', border: 'none', color: '#666', cursor: 'pointer', fontSize: '14px', lineHeight: 1, padding: '0 2px' }}
@@ -8659,7 +7671,7 @@ Return only 2 paragraphs: first problem, second solution.`;
                     const deltaCm = (cur - orig) * 100;
                     return (
                       <div key={axis} style={{ display: 'flex', alignItems: 'center', gap: '5px', marginBottom: '4px' }}>
-                        <span style={{ color: axisColors[i], fontSize: '11px', fontWeight: 700, width: '10px', flexShrink: 0 }}>{axis}</span>
+                        <span style={{ color: axisColors[i], fontSize: '14px', fontWeight: 700, width: '10px', flexShrink: 0 }}>{axis}</span>
                         <input
                           key={`jp-${jointIndex}-${i}-${editedVersion}-${currentFrameIndex}`}
                           type="number"
@@ -8689,7 +7701,7 @@ Return only 2 paragraphs: first problem, second solution.`;
                             border: `1px solid ${axisColors[i]}44`,
                             borderRadius: '4px',
                             color: '#eee',
-                            fontSize: '11px',
+                            fontSize: '14px',
                             padding: '2px 5px',
                             fontFamily: 'monospace',
                             outline: 'none',
@@ -8698,7 +7710,7 @@ Return only 2 paragraphs: first problem, second solution.`;
                         />
                         <span style={{
                           color: Math.abs(deltaCm) < 0.05 ? '#555' : deltaCm > 0 ? '#4ade80' : '#f87171',
-                          fontSize: '10px',
+                          fontSize: '13px',
                           width: '52px',
                           textAlign: 'right',
                           flexShrink: 0,
@@ -8819,249 +7831,201 @@ Return only 2 paragraphs: first problem, second solution.`;
             </div>
 
             {/* Chat Assistant Bubble */}
-          {isChatOpen && (
-            <div style={{
-              position: "absolute",
-              left: "calc(100% + 8px)",
-              bottom: "16px",
-              width: "380px",
-              maxHeight: "500px",
-              background: "#1a1a1a",
-              border: "2px solid #444",
-              borderRadius: "16px",
-              boxShadow: "0 8px 32px rgba(0,0,0,0.5)",
-              display: "flex",
-              flexDirection: "column",
-              overflow: "hidden",
-              zIndex: 100,
-              transformOrigin: "bottom left"
-            }}>
-              {/* Chat Header */}
+            {isChatOpen && (
               <div style={{
-                padding: "12px 16px",
-                background: "linear-gradient(135deg, #a855f7, #6366f1)",
+                position: "absolute",
+                left: "calc(100% + 8px)",
+                bottom: "16px",
+                width: "380px",
+                maxHeight: "500px",
+                background: "#1a1a1a",
+                border: "2px solid #444",
+                borderRadius: "16px",
+                boxShadow: "0 8px 32px rgba(0,0,0,0.5)",
                 display: "flex",
-                justifyContent: "space-between",
-                alignItems: "center"
+                flexDirection: "column",
+                overflow: "hidden",
+                zIndex: 100,
+                transformOrigin: "bottom left"
               }}>
-                <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-                  <MessageCircle size={18} />
-                  <span style={{ fontWeight: 700, fontSize: "14px" }}>Skeleton Edit Assistant</span>
-                </div>
-                <button
-                  onClick={() => setIsChatOpen(false)}
-                  style={{
-                    background: "transparent",
-                    border: "none",
-                    cursor: "pointer",
-                    color: "#fff",
-                    padding: "4px",
-                    display: "flex",
-                    alignItems: "center"
-                  }}
-                >
-                  <X size={18} />
-                </button>
-              </div>
-
-              {/* API Key Input */}
-              {showApiKeyInput && (
+                {/* Chat Header */}
                 <div style={{
                   padding: "12px 16px",
-                  background: "#2a2a2a",
-                  borderBottom: "1px solid #444"
+                  background: "linear-gradient(135deg, #a855f7, #6366f1)",
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center"
                 }}>
-                  <p style={{ margin: "0 0 8px 0", fontSize: "12px", color: "#ccc" }}>
-                    Enter your Groq API key to use the chat assistant:
-                  </p>
-                  <div style={{ display: "flex", gap: "8px" }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+                    <MessageCircle size={18} />
+                    <span style={{ fontWeight: 700, fontSize: "14px" }}>Skeleton Edit Assistant</span>
+                  </div>
+                  <button
+                    onClick={() => setIsChatOpen(false)}
+                    style={{
+                      background: "transparent",
+                      border: "none",
+                      cursor: "pointer",
+                      color: "#fff",
+                      padding: "4px",
+                      display: "flex",
+                      alignItems: "center"
+                    }}
+                  >
+                    <X size={18} />
+                  </button>
+                </div>
+
+                {/* Chat Error */}
+                {chatError && (
+                  <div style={{
+                    padding: "10px 16px",
+                    background: "rgba(255, 92, 92, 0.15)",
+                    borderBottom: "1px solid rgba(255, 92, 92, 0.3)",
+                    fontSize: "12px",
+                    color: "#ff5c5c"
+                  }}>
+                    {chatError}
+                  </div>
+                )}
+
+                {/* Chat Messages */}
+                <div
+                  ref={chatContainerRef}
+                  style={{
+                    flex: 1,
+                    overflowY: "auto",
+                    padding: "16px",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: "12px",
+                    minHeight: "200px",
+                    maxHeight: "300px"
+                  }}
+                >
+                  {chatMessages.length === 0 && (
+                    <div style={{ textAlign: "center", color: "#888", fontSize: "13px", padding: "20px" }}>
+                      <p style={{ margin: "0 0 8px 0" }}>👋 Hi! I can help you edit the skeleton using natural language.</p>
+                      <p style={{ margin: "0 0 6px 0", fontSize: "12px" }}>Use batting-side names: L = Leading, R = Trailing.</p>
+                      <p style={{ margin: 0, fontSize: "12px" }}>Try saying: "Raise the L arm by 5cm" or "Move the leading shoulder forward by 2cm"</p>
+                    </div>
+                  )}
+                  {chatMessages.map((msg, idx) => (
+                    <div
+                      key={idx}
+                      style={{
+                        alignSelf: msg.role === "user" ? "flex-end" : "flex-start",
+                        maxWidth: "85%"
+                      }}
+                    >
+                      <div style={{
+                        padding: "10px 14px",
+                        borderRadius: msg.role === "user" ? "16px 16px 4px 16px" : "16px 16px 16px 4px",
+                        background: msg.role === "user" ? "linear-gradient(135deg, #a855f7, #6366f1)" : "#2a2a2a",
+                        color: "#fff",
+                        fontSize: "13px",
+                        lineHeight: "1.4",
+                        whiteSpace: "pre-wrap",
+                        wordBreak: "break-word"
+                      }}>
+                        {msg.content}
+                      </div>
+                    </div>
+                  ))}
+                  {isChatLoading && (
+                    <div style={{ alignSelf: "flex-start" }}>
+                      <div style={{
+                        padding: "12px 16px",
+                        borderRadius: "16px 16px 16px 4px",
+                        background: "#2a2a2a",
+                        display: "flex",
+                        alignItems: "center",
+                        gap: "8px"
+                      }}>
+                        <Loader2 size={16} style={{ animation: "spin 1s linear infinite" }} />
+                        <span style={{ fontSize: "13px", color: "#888" }}>Thinking...</span>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* Chat Input */}
+                <div style={{
+                  padding: "12px 16px",
+                  borderTop: "1px solid #333",
+                  background: "#111"
+                }}>
+                  <div style={{ display: "flex", gap: "8px", alignItems: "center" }}>
+                    <button
+                      onClick={isListening ? stopVoiceInput : startVoiceInput}
+                      title={isListening ? "Stop listening" : "Start voice input"}
+                      style={{
+                        padding: "10px",
+                        background: isListening ? "#ff5c5c" : "#333",
+                        color: "#fff",
+                        border: "none",
+                        borderRadius: "50%",
+                        cursor: "pointer",
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        animation: isListening ? "pulse 1.5s infinite" : "none"
+                      }}
+                    >
+                      {isListening ? <MicOff size={18} /> : <Mic size={18} />}
+                    </button>
                     <input
-                      type="password"
-                      placeholder="gsk_..."
-                      value={groqApiKey}
-                      onChange={(e) => setGroqApiKey(e.target.value)}
+                      type="text"
+                      value={chatInput}
+                      onChange={(e) => setChatInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && chatInput.trim() && !isChatLoading) {
+                          processChatMessage(chatInput.trim());
+                          setChatInput("");
+                        }
+                      }}
+                      placeholder={isListening ? "Listening..." : "Type or speak your edit..."}
+                      disabled={isChatLoading}
                       style={{
                         flex: 1,
-                        padding: "8px 12px",
-                        background: "#111",
-                        border: "1px solid #444",
-                        borderRadius: "6px",
+                        padding: "10px 14px",
+                        background: "#2a2a2a",
+                        border: isListening ? "2px solid #ff5c5c" : "1px solid #444",
+                        borderRadius: "24px",
                         color: "#fff",
-                        fontSize: "13px"
+                        fontSize: "13px",
+                        outline: "none"
                       }}
                     />
                     <button
-                      onClick={() => saveApiKey(groqApiKey)}
-                      disabled={!groqApiKey}
+                      onClick={() => {
+                        if (chatInput.trim() && !isChatLoading) {
+                          processChatMessage(chatInput.trim());
+                          setChatInput("");
+                        }
+                      }}
+                      disabled={!chatInput.trim() || isChatLoading}
                       style={{
-                        padding: "8px 16px",
-                        background: groqApiKey ? "#1aff8c" : "#444",
-                        color: groqApiKey ? "#000" : "#888",
+                        padding: "10px",
+                        background: chatInput.trim() && !isChatLoading ? "linear-gradient(135deg, #1aff8c, #b7ff9a)" : "#333",
+                        color: chatInput.trim() && !isChatLoading ? "#000" : "#666",
                         border: "none",
-                        borderRadius: "6px",
-                        fontWeight: 700,
-                        cursor: groqApiKey ? "pointer" : "not-allowed"
+                        borderRadius: "50%",
+                        cursor: chatInput.trim() && !isChatLoading ? "pointer" : "not-allowed",
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "center"
                       }}
                     >
-                      Save
+                      <Send size={18} />
                     </button>
                   </div>
-                  <p style={{ margin: "8px 0 0 0", fontSize: "11px", color: "#888" }}>
-                    Get your free API key at <a href="https://console.groq.com" target="_blank" rel="noopener noreferrer" style={{ color: "#a855f7" }}>console.groq.com</a>
-                  </p>
-                </div>
-              )}
-
-              {/* Chat Error */}
-              {chatError && (
-                <div style={{
-                  padding: "10px 16px",
-                  background: "rgba(255, 92, 92, 0.15)",
-                  borderBottom: "1px solid rgba(255, 92, 92, 0.3)",
-                  fontSize: "12px",
-                  color: "#ff5c5c"
-                }}>
-                  {chatError}
-                </div>
-              )}
-
-              {/* Chat Messages */}
-              <div
-                ref={chatContainerRef}
-                style={{
-                  flex: 1,
-                  overflowY: "auto",
-                  padding: "16px",
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: "12px",
-                  minHeight: "200px",
-                  maxHeight: "300px"
-                }}
-              >
-                {chatMessages.length === 0 && (
-                  <div style={{ textAlign: "center", color: "#888", fontSize: "13px", padding: "20px" }}>
-                    <p style={{ margin: "0 0 8px 0" }}>👋 Hi! I can help you edit the skeleton using natural language.</p>
-                    <p style={{ margin: "0 0 6px 0", fontSize: "12px" }}>Use batting-side names: L = Leading, R = Trailing.</p>
-                    <p style={{ margin: 0, fontSize: "12px" }}>Try saying: "Raise the L arm by 5cm" or "Move the leading shoulder forward by 2cm"</p>
-                  </div>
-                )}
-                {chatMessages.map((msg, idx) => (
-                  <div
-                    key={idx}
-                    style={{
-                      alignSelf: msg.role === "user" ? "flex-end" : "flex-start",
-                      maxWidth: "85%"
-                    }}
-                  >
-                    <div style={{
-                      padding: "10px 14px",
-                      borderRadius: msg.role === "user" ? "16px 16px 4px 16px" : "16px 16px 16px 4px",
-                      background: msg.role === "user" ? "linear-gradient(135deg, #a855f7, #6366f1)" : "#2a2a2a",
-                      color: "#fff",
-                      fontSize: "13px",
-                      lineHeight: "1.4",
-                      whiteSpace: "pre-wrap",
-                      wordBreak: "break-word"
-                    }}>
-                      {msg.content}
-                    </div>
-                  </div>
-                ))}
-                {isChatLoading && (
-                  <div style={{ alignSelf: "flex-start" }}>
-                    <div style={{
-                      padding: "12px 16px",
-                      borderRadius: "16px 16px 16px 4px",
-                      background: "#2a2a2a",
-                      display: "flex",
-                      alignItems: "center",
-                      gap: "8px"
-                    }}>
-                      <Loader2 size={16} style={{ animation: "spin 1s linear infinite" }} />
-                      <span style={{ fontSize: "13px", color: "#888" }}>Thinking...</span>
-                    </div>
-                  </div>
-                )}
-              </div>
-
-              {/* Chat Input */}
-              <div style={{
-                padding: "12px 16px",
-                borderTop: "1px solid #333",
-                background: "#111"
-              }}>
-                <div style={{ display: "flex", gap: "8px", alignItems: "center" }}>
-                  <button
-                    onClick={isListening ? stopVoiceInput : startVoiceInput}
-                    title={isListening ? "Stop listening" : "Start voice input"}
-                    style={{
-                      padding: "10px",
-                      background: isListening ? "#ff5c5c" : "#333",
-                      color: "#fff",
-                      border: "none",
-                      borderRadius: "50%",
-                      cursor: "pointer",
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "center",
-                      animation: isListening ? "pulse 1.5s infinite" : "none"
-                    }}
-                  >
-                    {isListening ? <MicOff size={18} /> : <Mic size={18} />}
-                  </button>
-                  <input
-                    type="text"
-                    value={chatInput}
-                    onChange={(e) => setChatInput(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" && chatInput.trim() && !isChatLoading) {
-                        processChatMessage(chatInput.trim());
-                        setChatInput("");
-                      }
-                    }}
-                    placeholder={isListening ? "Listening..." : "Type or speak your edit..."}
-                    disabled={isChatLoading}
-                    style={{
-                      flex: 1,
-                      padding: "10px 14px",
-                      background: "#2a2a2a",
-                      border: isListening ? "2px solid #ff5c5c" : "1px solid #444",
-                      borderRadius: "24px",
-                      color: "#fff",
-                      fontSize: "13px",
-                      outline: "none"
-                    }}
-                  />
-                  <button
-                    onClick={() => {
-                      if (chatInput.trim() && !isChatLoading) {
-                        processChatMessage(chatInput.trim());
-                        setChatInput("");
-                      }
-                    }}
-                    disabled={!chatInput.trim() || isChatLoading}
-                    style={{
-                      padding: "10px",
-                      background: chatInput.trim() && !isChatLoading ? "linear-gradient(135deg, #1aff8c, #b7ff9a)" : "#333",
-                      color: chatInput.trim() && !isChatLoading ? "#000" : "#666",
-                      border: "none",
-                      borderRadius: "50%",
-                      cursor: chatInput.trim() && !isChatLoading ? "pointer" : "not-allowed",
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "center"
-                    }}
-                  >
-                    <Send size={18} />
-                  </button>
                 </div>
               </div>
-            </div>
-          )}
-        </div>
+            )}
+          </div>
 
-        <div style={{ background: "#1a1a1a", border: "2px solid #333", borderRadius: "12px", padding: "20px", display: "flex", flexDirection: "column", gap: "15px" }}>
+          <div style={{ background: "#1a1a1a", border: "2px solid #333", borderRadius: "12px", padding: "20px", display: "flex", flexDirection: "column", gap: "15px" }}>
             <h2 style={{ margin: 0, fontSize: "24px" }}>Saved Works</h2>
             {savedSequences.length === 0 ? (
               <p style={{ margin: 0, color: "#999", fontSize: "15px" }}>
@@ -9123,242 +8087,242 @@ Return only 2 paragraphs: first problem, second solution.`;
       </div>
 
       {showingSkeletonView && hasAnalyzed && (
-      <div
-        style={{
-          display: "flex",
-          flexDirection: "column",
-          gap: "12px",
-          overflow: "hidden",
-          flex: 1,
-          minHeight: 0
-        }}
-      >
-        <div style={{ display: "flex", flexDirection: "column", gap: "12px", flex: 1, minHeight: 0 }}>
-          <div
-            style={{
-              display: "flex",
-              flexWrap: "wrap",
-              alignItems: "center",
-              justifyContent: "center",
-              gap: "16px 24px",
-              padding: "2px 8px 6px 8px",
-              flexShrink: 0
-            }}
-          >
-            {[
-              { label: "Baseline", isBaseline: true },
-              { label: "Elite", color: "#1aff8c" },
-              { label: "Great", color: "#7CFF9E" },
-              { label: "Good", color: "#FFD166" },
-              { label: "Average", color: "#FFA500" },
-              { label: "Poor", color: "#FF5C5C" }
-            ].map((item) => (
-              <div key={item.label} style={{ display: "flex", alignItems: "center", gap: "9px" }}>
-                {item.isBaseline ? (
-                  <div
-                    style={{
-                      width: "22px",
-                      height: "0px",
-                      borderTop: "3px dashed #e5e7eb",
-                      opacity: 0.95
-                    }}
-                  />
-                ) : (
-                  <div style={{ width: "18px", height: "18px", borderRadius: "4px", backgroundColor: item.color, boxShadow: `0 0 10px ${item.color}66` }} />
+        <div
+          style={{
+            display: "flex",
+            flexDirection: "column",
+            gap: "12px",
+            overflow: "hidden",
+            flex: 1,
+            minHeight: 0
+          }}
+        >
+          <div style={{ display: "flex", flexDirection: "column", gap: "12px", flex: 1, minHeight: 0 }}>
+            <div
+              style={{
+                display: "flex",
+                flexWrap: "wrap",
+                alignItems: "center",
+                justifyContent: "center",
+                gap: "16px 24px",
+                padding: "2px 8px 6px 8px",
+                flexShrink: 0
+              }}
+            >
+              {[
+                { label: "Baseline", isBaseline: true },
+                { label: "Elite", color: "#1aff8c" },
+                { label: "Great", color: "#7CFF9E" },
+                { label: "Good", color: "#FFD166" },
+                { label: "Average", color: "#FFA500" },
+                { label: "Poor", color: "#FF5C5C" }
+              ].map((item) => (
+                <div key={item.label} style={{ display: "flex", alignItems: "center", gap: "9px" }}>
+                  {item.isBaseline ? (
+                    <div
+                      style={{
+                        width: "22px",
+                        height: "0px",
+                        borderTop: "3px dashed #e5e7eb",
+                        opacity: 0.95
+                      }}
+                    />
+                  ) : (
+                    <div style={{ width: "18px", height: "18px", borderRadius: "4px", backgroundColor: item.color, boxShadow: `0 0 10px ${item.color}66` }} />
+                  )}
+                  <div style={{ color: "#fff", fontSize: "16px", fontWeight: 700, letterSpacing: "0.2px" }}>{item.label}</div>
+                </div>
+              ))}
+              <div style={{ width: "1px", height: "20px", background: "#505050", margin: "0 4px" }} />
+              <div style={{ display: "flex", alignItems: "center", gap: "9px" }}>
+                <div style={{ width: "16px", height: "16px", borderRadius: "50%", backgroundColor: "#a855f7", boxShadow: "0 0 10px rgba(168,85,247,0.55)" }} />
+                <div style={{ color: "#fff", fontSize: "16px", fontWeight: 700, letterSpacing: "0.2px" }}>Backlift</div>
+              </div>
+              <div style={{ display: "flex", alignItems: "center", gap: "9px" }}>
+                <div style={{ width: "16px", height: "16px", borderRadius: "50%", backgroundColor: "#ec4899", boxShadow: "0 0 10px rgba(236,72,153,0.55)" }} />
+                <div style={{ color: "#fff", fontSize: "16px", fontWeight: 700, letterSpacing: "0.2px" }}>Contact</div>
+              </div>
+            </div>
+
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "12px", flex: 1, minHeight: 0 }}>
+              {/* Upper Body Metrics */}
+              <div
+                style={{
+                  background: "#111",
+                  border: "2px solid #333",
+                  borderRadius: "12px",
+                  padding: "14px",
+                  overflow: "hidden",
+                  display: "flex",
+                  flexDirection: "column",
+                  minHeight: 0
+                }}
+              >
+                <h3 style={{ textAlign: "center", marginBottom: "8px", flexShrink: 0 }}>
+                  Upper Body Metrics
+                </h3>
+
+                {!upperBodyMetrics && (
+                  <p style={{ color: "#777", textAlign: "center" }}>
+                    Move slider to analyze shot
+                  </p>
                 )}
-                <div style={{ color: "#fff", fontSize: "16px", fontWeight: 700, letterSpacing: "0.2px" }}>{item.label}</div>
+
+                {upperBodyMetrics && (
+                  <div className="metric-scroll-row" style={getMetricGridStyle(upperGridItemCount)}>
+                    {UPPER_BODY_CONFIG.map((param) => {
+                      const override = builtInMetricOverrides[param.key] || null;
+                      const value = upperBodyMetrics[param.key];
+                      const grade = classifyMetric(param.classifyKey, value);
+                      const series = allFramesUpperMetrics.map((m) => m[param.key]);
+                      const baselineSeries = baselineUpperMetrics.map((m) => m[param.key]);
+                      const suggestion = withNaturalSuggestionText(buildMetricSuggestion(param.key, series, value, grade));
+                      const displayParam = override?.label
+                        ? { ...param, label: override.label }
+                        : param;
+                      const displayDescription = override?.description || METRIC_DESCRIPTIONS[param.descriptionKey];
+
+                      return (
+                        <MetricCard
+                          key={param.key}
+                          param={displayParam}
+                          value={`${value.toFixed(2)} ${param.unit}`}
+                          grade={grade}
+                          isSelected={selectedMetric === param.key}
+                          series={series}
+                          baselineSeries={baselineSeries}
+                          description={displayDescription}
+                          ranges={formatMetricRangeDisplay(param.classifyKey, param.unit) || METRIC_RANGES[param.descriptionKey]}
+                          onEdit={() => openBuiltInMetricEditDialog(param, "upper")}
+                          suggestion={suggestion}
+                          onApplySuggestion={applySuggestionToSkeleton}
+                        />
+                      );
+                    })}
+
+                    {/* Custom Upper Body Metrics */}
+                    {customUpperMetrics.map((metric) => {
+                      const joints = skeletonFramesRef.current?.[currentFrameIndex] ||
+                        (jointsData?.[currentFrameIndex] ? extractFrameJoints(jointsData[currentFrameIndex]) : null);
+                      const value = computeCustomMetricValue(metric, joints);
+                      const series = (skeletonFramesRef.current || []).map((frame) => computeCustomMetricValue(metric, frame));
+                      const grade = classifyMetric(metric.key, value);
+                      const suggestion = withNaturalSuggestionText(
+                        buildCustomMetricSuggestion(metric, series, value, grade, "upper")
+                      );
+
+                      return (
+                        <CustomMetricCard
+                          key={metric.key}
+                          metric={metric}
+                          value={value}
+                          currentIndex={currentFrameIndex}
+                          series={series}
+                          onDelete={deleteCustomMetric}
+                          onEdit={openEditMetricDialog}
+                          target="upper"
+                          suggestion={suggestion}
+                          onApplySuggestion={applySuggestionToSkeleton}
+                        />
+                      );
+                    })}
+
+                    {/* Add Metric Card */}
+                    <AddMetricCard onClick={() => openAddMetricDialog("upper")} />
+                  </div>
+                )}
               </div>
-            ))}
-            <div style={{ width: "1px", height: "20px", background: "#505050", margin: "0 4px" }} />
-            <div style={{ display: "flex", alignItems: "center", gap: "9px" }}>
-              <div style={{ width: "16px", height: "16px", borderRadius: "50%", backgroundColor: "#a855f7", boxShadow: "0 0 10px rgba(168,85,247,0.55)" }} />
-              <div style={{ color: "#fff", fontSize: "16px", fontWeight: 700, letterSpacing: "0.2px" }}>Backlift</div>
+
+              {/* Lower Body Metrics */}
+              <div
+                style={{
+                  background: "#111",
+                  border: "2px solid #333",
+                  borderRadius: "12px",
+                  padding: "14px",
+                  overflow: "hidden",
+                  display: "flex",
+                  flexDirection: "column",
+                  minHeight: 0
+                }}
+              >
+                <h3 style={{ textAlign: "center", marginBottom: "8px", flexShrink: 0 }}>
+                  Lower Body Metrics
+                </h3>
+
+                {!lowerBodyMetrics && (
+                  <p style={{ color: "#777", textAlign: "center" }}>
+                    Move slider to analyze shot
+                  </p>
+                )}
+
+                {lowerBodyMetrics && (
+                  <div className="metric-scroll-row" style={getMetricGridStyle(lowerGridItemCount)}>
+                    {LOWER_BODY_CONFIG.map((param) => {
+                      const override = builtInMetricOverrides[param.key] || null;
+                      const value = lowerBodyMetrics[param.key];
+                      const grade = classifyMetric(param.classifyKey, value);
+                      const series = allFramesLowerMetrics.map((m) => m[param.key]);
+                      const baselineSeries = baselineLowerMetrics.map((m) => m[param.key]);
+                      const suggestion = withNaturalSuggestionText(buildMetricSuggestion(param.key, series, value, grade));
+                      const displayParam = override?.label
+                        ? { ...param, label: override.label }
+                        : param;
+                      const displayDescription = override?.description || METRIC_DESCRIPTIONS[param.descriptionKey];
+
+                      return (
+                        <MetricCard
+                          key={param.key}
+                          param={displayParam}
+                          value={`${value.toFixed(2)} ${param.unit}`}
+                          grade={grade}
+                          isSelected={selectedMetric === param.key}
+                          series={series}
+                          baselineSeries={baselineSeries}
+                          description={displayDescription}
+                          ranges={formatMetricRangeDisplay(param.classifyKey, param.unit) || METRIC_RANGES[param.descriptionKey]}
+                          onEdit={() => openBuiltInMetricEditDialog(param, "lower")}
+                          suggestion={suggestion}
+                          onApplySuggestion={applySuggestionToSkeleton}
+                        />
+                      );
+                    })}
+
+                    {/* Custom Lower Body Metrics */}
+                    {customLowerMetrics.map((metric) => {
+                      const joints = skeletonFramesRef.current?.[currentFrameIndex] ||
+                        (jointsData?.[currentFrameIndex] ? extractFrameJoints(jointsData[currentFrameIndex]) : null);
+                      const value = computeCustomMetricValue(metric, joints);
+                      const series = (skeletonFramesRef.current || []).map((frame) => computeCustomMetricValue(metric, frame));
+                      const grade = classifyMetric(metric.key, value);
+                      const suggestion = withNaturalSuggestionText(
+                        buildCustomMetricSuggestion(metric, series, value, grade, "lower")
+                      );
+
+                      return (
+                        <CustomMetricCard
+                          key={metric.key}
+                          metric={metric}
+                          value={value}
+                          currentIndex={currentFrameIndex}
+                          series={series}
+                          onDelete={deleteCustomMetric}
+                          onEdit={openEditMetricDialog}
+                          target="lower"
+                          suggestion={suggestion}
+                          onApplySuggestion={applySuggestionToSkeleton}
+                        />
+                      );
+                    })}
+
+                    {/* Add Metric Card */}
+                    <AddMetricCard onClick={() => openAddMetricDialog("lower")} />
+                  </div>
+                )}
+              </div>
             </div>
-            <div style={{ display: "flex", alignItems: "center", gap: "9px" }}>
-              <div style={{ width: "16px", height: "16px", borderRadius: "50%", backgroundColor: "#ec4899", boxShadow: "0 0 10px rgba(236,72,153,0.55)" }} />
-              <div style={{ color: "#fff", fontSize: "16px", fontWeight: 700, letterSpacing: "0.2px" }}>Contact</div>
-            </div>
-          </div>
-
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "12px", flex: 1, minHeight: 0 }}>
-            {/* Upper Body Metrics */}
-            <div
-              style={{
-                background: "#111",
-                border: "2px solid #333",
-                borderRadius: "12px",
-                padding: "14px",
-                overflow: "hidden",
-                display: "flex",
-                flexDirection: "column",
-                minHeight: 0
-              }}
-            >
-              <h3 style={{ textAlign: "center", marginBottom: "8px", flexShrink: 0 }}>
-                Upper Body Metrics
-              </h3>
-
-              {!upperBodyMetrics && (
-                <p style={{ color: "#777", textAlign: "center" }}>
-                  Move slider to analyze shot
-                </p>
-              )}
-
-              {upperBodyMetrics && (
-                <div className="metric-scroll-row" style={getMetricGridStyle(upperGridItemCount)}>
-                {UPPER_BODY_CONFIG.map((param) => {
-                  const override = builtInMetricOverrides[param.key] || null;
-                  const value = upperBodyMetrics[param.key];
-                  const grade = classifyMetric(param.classifyKey, value);
-                  const series = allFramesUpperMetrics.map((m) => m[param.key]);
-                  const baselineSeries = baselineUpperMetrics.map((m) => m[param.key]);
-                  const suggestion = withNaturalSuggestionText(buildMetricSuggestion(param.key, series, value, grade));
-                  const displayParam = override?.label
-                    ? { ...param, label: override.label }
-                    : param;
-                  const displayDescription = override?.description || METRIC_DESCRIPTIONS[param.descriptionKey];
-
-                  return (
-                    <MetricCard
-                      key={param.key}
-                      param={displayParam}
-                      value={`${value.toFixed(2)} ${param.unit}`}
-                      grade={grade}
-                      isSelected={selectedMetric === param.key}
-                      series={series}
-                      baselineSeries={baselineSeries}
-                      description={displayDescription}
-                      ranges={formatMetricRangeDisplay(param.classifyKey, param.unit) || METRIC_RANGES[param.descriptionKey]}
-                      onEdit={() => openBuiltInMetricEditDialog(param, "upper")}
-                      suggestion={suggestion}
-                      onApplySuggestion={applySuggestionToSkeleton}
-                    />
-                  );
-                })}
-                
-                {/* Custom Upper Body Metrics */}
-                {customUpperMetrics.map((metric) => {
-                  const joints = skeletonFramesRef.current?.[currentFrameIndex] || 
-                    (jointsData?.[currentFrameIndex] ? extractFrameJoints(jointsData[currentFrameIndex]) : null);
-                  const value = computeCustomMetricValue(metric, joints);
-                  const series = (skeletonFramesRef.current || []).map((frame) => computeCustomMetricValue(metric, frame));
-                  const grade = classifyMetric(metric.key, value);
-                  const suggestion = withNaturalSuggestionText(
-                    buildCustomMetricSuggestion(metric, series, value, grade, "upper")
-                  );
-                  
-                  return (
-                    <CustomMetricCard
-                      key={metric.key}
-                      metric={metric}
-                      value={value}
-                      currentIndex={currentFrameIndex}
-                      series={series}
-                      onDelete={deleteCustomMetric}
-                      onEdit={openEditMetricDialog}
-                      target="upper"
-                      suggestion={suggestion}
-                      onApplySuggestion={applySuggestionToSkeleton}
-                    />
-                  );
-                })}
-                
-                {/* Add Metric Card */}
-                <AddMetricCard onClick={() => openAddMetricDialog("upper")} />
-              </div>
-            )}
-          </div>
-
-            {/* Lower Body Metrics */}
-            <div
-              style={{
-                background: "#111",
-                border: "2px solid #333",
-                borderRadius: "12px",
-                padding: "14px",
-                overflow: "hidden",
-                display: "flex",
-                flexDirection: "column",
-                minHeight: 0
-              }}
-            >
-              <h3 style={{ textAlign: "center", marginBottom: "8px", flexShrink: 0 }}>
-                Lower Body Metrics
-              </h3>
-
-              {!lowerBodyMetrics && (
-                <p style={{ color: "#777", textAlign: "center" }}>
-                  Move slider to analyze shot
-                </p>
-              )}
-
-              {lowerBodyMetrics && (
-                <div className="metric-scroll-row" style={getMetricGridStyle(lowerGridItemCount)}>
-                {LOWER_BODY_CONFIG.map((param) => {
-                  const override = builtInMetricOverrides[param.key] || null;
-                  const value = lowerBodyMetrics[param.key];
-                  const grade = classifyMetric(param.classifyKey, value);
-                  const series = allFramesLowerMetrics.map((m) => m[param.key]);
-                  const baselineSeries = baselineLowerMetrics.map((m) => m[param.key]);
-                  const suggestion = withNaturalSuggestionText(buildMetricSuggestion(param.key, series, value, grade));
-                  const displayParam = override?.label
-                    ? { ...param, label: override.label }
-                    : param;
-                  const displayDescription = override?.description || METRIC_DESCRIPTIONS[param.descriptionKey];
-
-                  return (
-                    <MetricCard
-                      key={param.key}
-                      param={displayParam}
-                      value={`${value.toFixed(2)} ${param.unit}`}
-                      grade={grade}
-                      isSelected={selectedMetric === param.key}
-                      series={series}
-                      baselineSeries={baselineSeries}
-                      description={displayDescription}
-                      ranges={formatMetricRangeDisplay(param.classifyKey, param.unit) || METRIC_RANGES[param.descriptionKey]}
-                      onEdit={() => openBuiltInMetricEditDialog(param, "lower")}
-                      suggestion={suggestion}
-                      onApplySuggestion={applySuggestionToSkeleton}
-                    />
-                  );
-                })}
-                
-                {/* Custom Lower Body Metrics */}
-                {customLowerMetrics.map((metric) => {
-                  const joints = skeletonFramesRef.current?.[currentFrameIndex] || 
-                    (jointsData?.[currentFrameIndex] ? extractFrameJoints(jointsData[currentFrameIndex]) : null);
-                  const value = computeCustomMetricValue(metric, joints);
-                  const series = (skeletonFramesRef.current || []).map((frame) => computeCustomMetricValue(metric, frame));
-                  const grade = classifyMetric(metric.key, value);
-                  const suggestion = withNaturalSuggestionText(
-                    buildCustomMetricSuggestion(metric, series, value, grade, "lower")
-                  );
-                  
-                  return (
-                    <CustomMetricCard
-                      key={metric.key}
-                      metric={metric}
-                      value={value}
-                      currentIndex={currentFrameIndex}
-                      series={series}
-                      onDelete={deleteCustomMetric}
-                      onEdit={openEditMetricDialog}
-                      target="lower"
-                      suggestion={suggestion}
-                      onApplySuggestion={applySuggestionToSkeleton}
-                    />
-                  );
-                })}
-                
-                {/* Add Metric Card */}
-                <AddMetricCard onClick={() => openAddMetricDialog("lower")} />
-              </div>
-            )}
-          </div>
           </div>
         </div>
-      </div>
       )}
 
       {isSaveDialogOpen && (
@@ -9481,11 +8445,11 @@ Return only 2 paragraphs: first problem, second solution.`;
               display: "flex",
               flexDirection: "column",
               gap: "20px",
-              fontSize: "15px",
+              fontSize: "20px",
               lineHeight: 1.5
             }}
           >
-            <h3 style={{ margin: 0, color: "#fff", fontSize: "22px" }}>
+            <h3 style={{ margin: 0, color: "#fff", fontSize: "27px" }}>
               {editingMetricContext
                 ? `${isBuiltInMetricEdit ? "Edit" : "Edit Custom"} ${addMetricTarget === "upper" ? "Upper Body" : "Lower Body"} Metric`
                 : `Add Custom ${addMetricTarget === "upper" ? "Upper Body" : "Lower Body"} Metric`}
@@ -9494,7 +8458,7 @@ Return only 2 paragraphs: first problem, second solution.`;
             {/* Name and Description */}
             <div style={{ display: "flex", gap: "16px" }}>
               <div style={{ flex: 1 }}>
-                <label style={{ display: "block", fontSize: "14px", color: "#aaa", marginBottom: "6px" }}>
+                <label style={{ display: "block", fontSize: "19px", color: "#ffffff", marginBottom: "6px" }}>
                   Metric Name *
                 </label>
                 <input
@@ -9509,12 +8473,12 @@ Return only 2 paragraphs: first problem, second solution.`;
                     border: "1px solid #3a3a3a",
                     background: "#0e0e0e",
                     color: "#fff",
-                    fontSize: "16px"
+                    fontSize: "21px"
                   }}
                 />
               </div>
               <div style={{ flex: 1 }}>
-                <label style={{ display: "block", fontSize: "14px", color: "#aaa", marginBottom: "6px" }}>
+                <label style={{ display: "block", fontSize: "19px", color: "#ffffff", marginBottom: "6px" }}>
                   Description
                 </label>
                 <input
@@ -9529,7 +8493,7 @@ Return only 2 paragraphs: first problem, second solution.`;
                     border: "1px solid #3a3a3a",
                     background: "#0e0e0e",
                     color: "#fff",
-                    fontSize: "16px"
+                    fontSize: "21px"
                   }}
                 />
               </div>
@@ -9537,112 +8501,112 @@ Return only 2 paragraphs: first problem, second solution.`;
 
             {/* Metric Type */}
             {!isBuiltInMetricEdit && (
-            <div>
-              <label style={{ display: "block", fontSize: "14px", color: "#aaa", marginBottom: "6px" }}>
-                Metric Type
-              </label>
-              <div style={{ display: "flex", gap: "12px" }}>
-                <button
-                  onClick={() => setNewMetricData((prev) => ({ 
-                    ...prev, 
-                    type: "angle", 
-                    selectedPoints: [],
-                    ranges: getDefaultCustomMetricRanges("angle")
-                  }))}  
-                  style={{
-                    flex: 1,
-                    padding: "12px",
-                    borderRadius: "8px",
-                    border: newMetricData.type === "angle" ? "2px solid #1aff8c" : "1px solid #3a3a3a",
-                    background: newMetricData.type === "angle" ? "rgba(26, 255, 140, 0.1)" : "#0e0e0e",
-                    color: newMetricData.type === "angle" ? "#1aff8c" : "#888",
-                    cursor: "pointer",
-                    fontWeight: 600,
-                    fontSize: "16px"
-                  }}
-                >
-                  Angle (3 points)
-                </button>
-                <button
-                  onClick={() => setNewMetricData((prev) => ({ 
-                    ...prev, 
-                    type: "distance", 
-                    selectedPoints: [],
-                    ranges: getDefaultCustomMetricRanges("distance")
-                  }))}  
-                  style={{
-                    flex: 1,
-                    padding: "12px",
-                    borderRadius: "8px",
-                    border: newMetricData.type === "distance" ? "2px solid #1aff8c" : "1px solid #3a3a3a",
-                    background: newMetricData.type === "distance" ? "rgba(26, 255, 140, 0.1)" : "#0e0e0e",
-                    color: newMetricData.type === "distance" ? "#1aff8c" : "#888",
-                    cursor: "pointer",
-                    fontWeight: 600,
-                    fontSize: "16px"
-                  }}
-                >
-                  Distance (2 points)
-                </button>
+              <div>
+                <label style={{ display: "block", fontSize: "19px", color: "#ffffff", marginBottom: "6px" }}>
+                  Metric Type
+                </label>
+                <div style={{ display: "flex", gap: "12px" }}>
+                  <button
+                    onClick={() => setNewMetricData((prev) => ({
+                      ...prev,
+                      type: "angle",
+                      selectedPoints: [],
+                      ranges: getDefaultCustomMetricRanges("angle")
+                    }))}
+                    style={{
+                      flex: 1,
+                      padding: "12px",
+                      borderRadius: "8px",
+                      border: newMetricData.type === "angle" ? "2px solid #1aff8c" : "1px solid #3a3a3a",
+                      background: newMetricData.type === "angle" ? "rgba(26, 255, 140, 0.1)" : "#0e0e0e",
+                      color: newMetricData.type === "angle" ? "#1aff8c" : "#888",
+                      cursor: "pointer",
+                      fontWeight: 600,
+                      fontSize: "21px"
+                    }}
+                  >
+                    Angle (3 points)
+                  </button>
+                  <button
+                    onClick={() => setNewMetricData((prev) => ({
+                      ...prev,
+                      type: "distance",
+                      selectedPoints: [],
+                      ranges: getDefaultCustomMetricRanges("distance")
+                    }))}
+                    style={{
+                      flex: 1,
+                      padding: "12px",
+                      borderRadius: "8px",
+                      border: newMetricData.type === "distance" ? "2px solid #1aff8c" : "1px solid #3a3a3a",
+                      background: newMetricData.type === "distance" ? "rgba(26, 255, 140, 0.1)" : "#0e0e0e",
+                      color: newMetricData.type === "distance" ? "#1aff8c" : "#ffffff",
+                      cursor: "pointer",
+                      fontWeight: 600,
+                      fontSize: "21px"
+                    }}
+                  >
+                    Distance (2 points)
+                  </button>
+                </div>
               </div>
-            </div>
             )}
 
             {/* Skeleton Point Selection */}
             {!isBuiltInMetricEdit && (
-            <div>
-              <label style={{ display: "block", fontSize: "14px", color: "#aaa", marginBottom: "6px" }}>
-                Select Points on Skeleton (click to select/deselect)
-              </label>
-              <div style={{ display: "flex", alignItems: "flex-start", gap: "20px" }}>
-                <SkeletonPointSelector
-                  selectedPoints={newMetricData.selectedPoints}
-                  onPointClick={handleSkeletonPointClick}
-                  metricType={newMetricData.type}
-                  bodyRegion={addMetricTarget}
-                />
-                <div style={{ flex: 1 }}>
-                  <div style={{ fontSize: "14px", color: "#888", marginBottom: "10px" }}>
-                    {newMetricData.type === "angle"
-                      ? "Select 3 points to form an angle. The middle point (2nd selected) will be the vertex."
-                      : "Select 2 points to measure the distance between them."}
-                  </div>
-                  {newMetricData.selectedPoints.length > 0 && (
-                    <div style={{ background: "#0e0e0e", padding: "10px", borderRadius: "6px", border: "1px solid #2a2a2a" }}>
-                      <div style={{ fontSize: "14px", color: "#aaa", marginBottom: "6px" }}>Selected Points:</div>
-                      {newMetricData.selectedPoints.map((point, idx) => (
-                        <div key={point} style={{ fontSize: "15px", color: "#fff", marginBottom: "4px" }}>
-                          {idx + 1}. {SKELETON_DISPLAY_POINTS[point]?.label || point}
-                        </div>
-                      ))}
+              <div>
+                <label style={{ display: "block", fontSize: "19px", color: "#ffffff", marginBottom: "6px" }}>
+                  Select Points on Skeleton (click to select/deselect)
+                </label>
+                <div style={{ display: "flex", alignItems: "flex-start", gap: "20px" }}>
+                  <SkeletonPointSelector
+                    selectedPoints={newMetricData.selectedPoints}
+                    onPointClick={handleSkeletonPointClick}
+                    metricType={newMetricData.type}
+                    bodyRegion={addMetricTarget}
+                  />
+                  <div style={{ flex: 1 }}>
+                    <div style={{ fontSize: "19px", color: "#ffffff", marginBottom: "10px" }}>
+                      {newMetricData.type === "angle"
+                        ? "Select 3 points to form an angle. The middle point (2nd selected) will be the vertex."
+                        : "Select 2 points to measure the distance between them."}
                     </div>
-                  )}
+                    {newMetricData.selectedPoints.length > 0 && (
+                      <div style={{ background: "#0e0e0e", padding: "10px", borderRadius: "6px", border: "1px solid #2a2a2a" }}>
+                        <div style={{ fontSize: "19px", color: "#ffffff", marginBottom: "6px" }}>Selected Points:</div>
+                        {newMetricData.selectedPoints.map((point, idx) => (
+                          <div key={point} style={{ fontSize: "20px", color: "#fff", marginBottom: "4px" }}>
+                            {idx + 1}. {SKELETON_DISPLAY_POINTS[point]?.label || point}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
                 </div>
               </div>
-            </div>
             )}
 
             {/* Phase Selection */}
             {!isBuiltInMetricEdit && (
-            <div>
-              <label style={{ display: "block", fontSize: "14px", color: "#aaa", marginBottom: "6px" }}>
-                Important Phases (select 1-2 to emphasize, or none/all for equal weight)
-              </label>
-              <PhaseSelector
-                selectedPhases={newMetricData.phases}
-                onPhaseToggle={handlePhaseToggle}
-              />
-              <div style={{ fontSize: "13px", color: "#666", marginTop: "6px" }}>
-                {newMetricData.phases.length === 0 || newMetricData.phases.length === 3
-                  ? "All phases will be weighted equally in the graph."
-                  : `${newMetricData.phases.length} phase(s) selected - the graph will emphasize these phases with thicker lines.`}
+              <div>
+                <label style={{ display: "block", fontSize: "19px", color: "#ffffff", marginBottom: "6px" }}>
+                  Important Phases (select 1-2 to emphasize, or none/all for equal weight)
+                </label>
+                <PhaseSelector
+                  selectedPhases={newMetricData.phases}
+                  onPhaseToggle={handlePhaseToggle}
+                />
+                <div style={{ fontSize: "18px", color: "#ffffff", marginTop: "6px" }}>
+                  {newMetricData.phases.length === 0 || newMetricData.phases.length === 3
+                    ? "All phases will be weighted equally in the graph."
+                    : `${newMetricData.phases.length} phase(s) selected - the graph will emphasize these phases with thicker lines.`}
+                </div>
               </div>
-            </div>
             )}
 
             {/* Range Definitions with Interactive Slider */}
             <div>
-              <label style={{ display: "block", fontSize: "14px", color: "#aaa", marginBottom: "10px" }}>
+              <label style={{ display: "block", fontSize: "19px", color: "#ffffff", marginBottom: "10px" }}>
                 Value Ranges (in {newMetricData.type === "angle" ? "degrees" : "meters"})
               </label>
 
@@ -9746,23 +8710,23 @@ Return only 2 paragraphs: first problem, second solution.`;
 
                   return (
                     <>
-                      <div style={{ fontSize: "13px", color: "#8b8b8b", marginBottom: "8px" }}>
+                      <div style={{ fontSize: "18px", color: "#ffffff", marginBottom: "8px" }}>
                         Set 4 sliders and map each segment to any grade you want. Add one extra slider for the outer Poor cutoff.
                       </div>
                       <div style={{ display: "grid", gridTemplateColumns: "repeat(4, minmax(0, 1fr))", gap: "6px", marginBottom: "8px" }}>
                         {[0, 1, 2, 3].map((slot) => (
                           <div key={`grade-slot-${slot}`}>
-                            <div style={{ fontSize: "12px", color: "#8b8b8b", marginBottom: "4px" }}>Segment {slot + 1}</div>
+                            <div style={{ fontSize: "17px", color: "#ffffff", marginBottom: "4px" }}>Segment {slot + 1}</div>
                             <select
                               value={gradeOrder[slot]}
                               onChange={(e) => updateCustomGradeOrderAt(slot, e.target.value)}
                               style={{
                                 width: "100%",
                                 background: "#1c1c1c",
-                                color: "#dedede",
+                                color: "#ffffff",
                                 border: "1px solid #343434",
                                 borderRadius: "6px",
-                                fontSize: "13px",
+                                fontSize: "18px",
                                 padding: "6px 8px"
                               }}
                             >
@@ -9776,7 +8740,7 @@ Return only 2 paragraphs: first problem, second solution.`;
                         ))}
                       </div>
                       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "8px" }}>
-                        <div style={{ fontSize: "13px", color: "#8b8b8b" }}>
+                        <div style={{ fontSize: "18px", color: "#ffffff" }}>
                           Current direction: {direction === "desc" ? "Reverse" : "Default"}
                         </div>
                         <button
@@ -9784,19 +8748,19 @@ Return only 2 paragraphs: first problem, second solution.`;
                           onClick={reverseCustomRangeOrder}
                           style={{
                             padding: "6px 10px",
-                            fontSize: "13px",
+                            fontSize: "16px",
                             fontWeight: 700,
                             borderRadius: "6px",
                             border: "1px solid #3a3a3a",
                             background: "#1d1d1d",
-                            color: "#d6d6d6",
+                            color: "#ffffff",
                             cursor: "pointer"
                           }}
                         >
                           Reverse Grade Order
                         </button>
                       </div>
-                      <div style={{ display: "flex", justifyContent: "space-between", fontSize: "13px", color: "#6f6f6f", marginBottom: "8px", fontFamily: "monospace" }}>
+                      <div style={{ display: "flex", justifyContent: "space-between", fontSize: "15px", color: "#ffffff", marginBottom: "8px", fontFamily: "monospace" }}>
                         <span>{safeMinLimit.toFixed(decimalPlaces)}</span>
                         <span>{safeMaxLimit.toFixed(decimalPlaces)}</span>
                       </div>
@@ -9829,7 +8793,7 @@ Return only 2 paragraphs: first problem, second solution.`;
                                   background: "rgba(8, 8, 8, 0.88)",
                                   border: `1px solid ${handle.color}`,
                                   color: handle.color,
-                                  fontSize: "11px",
+                                  fontSize: "16px",
                                   fontWeight: 700,
                                   lineHeight: 1.2,
                                   fontFamily: "monospace",
@@ -9901,10 +8865,10 @@ Return only 2 paragraphs: first problem, second solution.`;
                               padding: "8px"
                             }}
                           >
-                            <div style={{ fontSize: "13px", color: item.color, fontWeight: 700, marginBottom: "4px" }}>
+                            <div style={{ fontSize: "15px", color: item.color, fontWeight: 700, marginBottom: "4px" }}>
                               {item.label}
                             </div>
-                            <div style={{ fontSize: "13px", color: "#cfcfcf", fontFamily: "monospace" }}>
+                            <div style={{ fontSize: "15px", color: "#ffffff", fontFamily: "monospace" }}>
                               {item.text}
                             </div>
                           </div>
@@ -9915,11 +8879,11 @@ Return only 2 paragraphs: first problem, second solution.`;
                 })()}
               </div>
 
-              <div style={{ fontSize: "13px", color: "#666", marginTop: "8px" }}>
+              <div style={{ fontSize: "15px", color: "#ffffff", marginTop: "8px" }}>
                 Angle metrics use a fixed domain of -180 to 180 degrees. Distance metrics use a fixed domain of 0 to 1 meter. Values outside the outermost sliders are Poor. Segment-to-grade mapping is fully customizable.
               </div>
               {(customRangeError || addMetricRangeError) && (
-                <div style={{ fontSize: "13px", color: "#ff8a8a", marginTop: "6px" }}>
+                <div style={{ fontSize: "15px", color: "#ff8a8a", marginTop: "6px" }}>
                   {customRangeError || addMetricRangeError}
                 </div>
               )}
@@ -9936,7 +8900,7 @@ Return only 2 paragraphs: first problem, second solution.`;
                   background: "#222",
                   color: "#ddd",
                   cursor: "pointer",
-                  fontSize: "16px"
+                  fontSize: "18px"
                 }}
               >
                 Cancel
@@ -9957,17 +8921,17 @@ Return only 2 paragraphs: first problem, second solution.`;
                   fontWeight: 700,
                   cursor:
                     !newMetricData.name.trim() ||
-                    (!isBuiltInMetricEdit && newMetricData.selectedPoints.length !== (newMetricData.type === "angle" ? 3 : 2)) ||
-                    Boolean(addMetricRangeError)
+                      (!isBuiltInMetricEdit && newMetricData.selectedPoints.length !== (newMetricData.type === "angle" ? 3 : 2)) ||
+                      Boolean(addMetricRangeError)
                       ? "not-allowed"
                       : "pointer",
                   opacity:
                     !newMetricData.name.trim() ||
-                    (!isBuiltInMetricEdit && newMetricData.selectedPoints.length !== (newMetricData.type === "angle" ? 3 : 2)) ||
-                    Boolean(addMetricRangeError)
+                      (!isBuiltInMetricEdit && newMetricData.selectedPoints.length !== (newMetricData.type === "angle" ? 3 : 2)) ||
+                      Boolean(addMetricRangeError)
                       ? 0.5
                       : 1,
-                  fontSize: "16px"
+                  fontSize: "18px"
                 }}
               >
                 {editingMetricContext ? "Update Metric" : "Add Metric"}
