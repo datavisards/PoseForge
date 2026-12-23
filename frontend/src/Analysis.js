@@ -83,9 +83,12 @@ import {
   computeUpperBodyMetrics as computeUpperBodyMetricsFromJoints,
   getMetricValueFromJoints as computeMetricValueFromJoints
 } from "./analysis/metricFormulas";
-import { ensureTwoParagraphSuggestion, splitSuggestionSections } from "./analysis/suggestionText";
+import { ensureTwoParagraphSuggestion, splitSuggestionSections, hasProblemAndFix } from "./analysis/suggestionText";
 import {
   callAiAgent,
+  API_NOT_CONFIGURED,
+  getAiConfig,
+  saveAiConfig,
   extractJsonObject,
   isSuggestionAgentBlocked,
   blockSuggestionAgentFor
@@ -156,6 +159,11 @@ export default function Analysis() {
   const [isCatalogLoading, setIsCatalogLoading] = useState(true);
   const [activeExample, setActiveExample] = useState(null);
   const [exampleError, setExampleError] = useState(null);
+  const [isApiDialogOpen, setIsApiDialogOpen] = useState(false);
+  const [apiDraft, setApiDraft] = useState(getAiConfig);
+  const [toastMessage, setToastMessage] = useState(null);
+  const toastTimeoutRef = useRef(null);
+  const apiPromptShownRef = useRef(false);
   const [isEditMode, setIsEditMode] = useState(false);
   const [isChangesBubbleOpen, setIsChangesBubbleOpen] = useState(false);
   const [changesSnapshot, setChangesSnapshot] = useState([]);
@@ -262,6 +270,7 @@ export default function Analysis() {
   const currentFrameIndexRef = useRef(currentFrameIndex);
   const frameImageLoadRequestRef = useRef(0);
   const activeExampleRef = useRef(null);
+  const trendChartSizeCacheRef = useRef(new Map());
   // Kept for the commented-out pose-backend code paths.
   // eslint-disable-next-line no-unused-vars
   const API = readClientEnv("REACT_APP_NGROK_CHANNEL") || readClientEnv("REACT_APP_API_BASE");
@@ -2477,6 +2486,12 @@ export default function Analysis() {
     setShowingSkeletonView(true);
     setCurrentFrameIndex(0);
     setIsExampleDialogOpen(false);
+    // Ask for API settings only after the first pick of this session.
+    if (!apiPromptShownRef.current) {
+      apiPromptShownRef.current = true;
+      setApiDraft(getAiConfig());
+      setIsApiDialogOpen(true);
+    }
 
     loadPersonData(clip.id, clip);
   }, [loadPersonData]);
@@ -2623,8 +2638,12 @@ export default function Analysis() {
 
     draw();
     window.addEventListener("resize", draw);
+    // The frame viewer flexes with the layout, not just the window.
+    const resizeObserver = typeof ResizeObserver !== "undefined" ? new ResizeObserver(draw) : null;
+    if (resizeObserver) resizeObserver.observe(canvas);
     return () => {
       window.removeEventListener("resize", draw);
+      if (resizeObserver) resizeObserver.disconnect();
     };
   }, [
     overlay2DKeypoints,
@@ -2816,14 +2835,22 @@ export default function Analysis() {
     if (!skeletonContainerRef.current || !jointsData) return;
 
     skeletonContainerRef.current.innerHTML = "";
+    const skeletonContainer = skeletonContainerRef.current;
 
     const scene = new THREE.Scene();
     scene.background = new THREE.Color(0x1a1a1a);
 
-    const width = skeletonContainerRef.current.clientWidth;
-    const height = skeletonContainerRef.current.clientHeight;
+    // Mutable so the resize observer below can keep picking, projection and the
+    // annotation overlay in sync with the panel's live size.
+    let width = Math.max(1, skeletonContainer.clientWidth);
+    let height = Math.max(1, skeletonContainer.clientHeight);
 
-    const camera = new THREE.PerspectiveCamera(60, width / height, 0.1, 1000);
+    // Keep at least a 60 degree view on both axes, so a tall, narrow panel
+    // doesn't crop the skeleton's sides.
+    const fitSkeletonFov = (aspect) => (
+      aspect >= 1 ? 60 : THREE.MathUtils.radToDeg(2 * Math.atan(Math.tan(THREE.MathUtils.degToRad(30)) / aspect))
+    );
+    const camera = new THREE.PerspectiveCamera(fitSkeletonFov(width / height), width / height, 0.1, 1000);
     const renderer = skeletonRendererRef.current || new THREE.WebGLRenderer({ antialias: true });
     skeletonRendererRef.current = renderer;
     renderer.setSize(width, height);
@@ -2890,13 +2917,8 @@ export default function Analysis() {
       upperMetrics = computeFilteredUpperMetricsAtFrame(currentFrameIndex, editableFrames);
       lowerMetrics = computeLowerBodyMetrics(jointsForAnnotation, prevJoints, heightCm);
 
-      if (currentFrameIndex === 0) {
-        setUpperBodyMetrics(null);
-        setLowerBodyMetrics(null);
-      } else {
-        setUpperBodyMetrics(upperMetrics);
-        setLowerBodyMetrics(lowerMetrics);
-      }
+      setUpperBodyMetrics(upperMetrics);
+      setLowerBodyMetrics(lowerMetrics);
 
       const skeleton = createMHRSkeleton(editableJoints, highlightedJoints);
       if (skeleton) {
@@ -3925,7 +3947,27 @@ export default function Analysis() {
     };
     animate();
 
+    // The skeleton panel flexes with the viewport, so resize the renderer,
+    // camera and overlay whenever its container changes size.
+    const resizeObserver = typeof ResizeObserver !== "undefined"
+      ? new ResizeObserver(() => {
+        const nextWidth = skeletonContainer.clientWidth;
+        const nextHeight = skeletonContainer.clientHeight;
+        if (!nextWidth || !nextHeight || (nextWidth === width && nextHeight === height)) return;
+        width = nextWidth;
+        height = nextHeight;
+        renderer.setSize(width, height);
+        overlayCanvas.width = width;
+        overlayCanvas.height = height;
+        camera.aspect = width / height;
+        camera.fov = fitSkeletonFov(camera.aspect);
+        camera.updateProjectionMatrix();
+      })
+      : null;
+    if (resizeObserver) resizeObserver.observe(skeletonContainer);
+
     return () => {
+      if (resizeObserver) resizeObserver.disconnect();
       if (animationId) cancelAnimationFrame(animationId);
       if (cleanupPointerHandlers) cleanupPointerHandlers();
       if (cleanupMouseControls) cleanupMouseControls();
@@ -4630,18 +4672,22 @@ export default function Analysis() {
       });
 
       const parsedResponse = extractJsonObject(responseContent)
-        || { explanation: responseContent || "I could not interpret that request.", edits: [] };
+        || { explanation: responseContent, edits: [] };
 
       // Apply edits if any
       console.log("[Editing Agent JSON Output]", JSON.stringify(parsedResponse));
-      let resultMessage = parsedResponse.explanation || "I processed your request.";
+      let resultMessage = String(parsedResponse.explanation || "").trim();
 
       if (parsedResponse.edits && parsedResponse.edits.length > 0) {
         const editResult = applySkeletonEdits(parsedResponse.edits, {
           autoOrientToBetterGrades: !userHasDirectionalIntent,
           directionalText: userMessage
         });
-        resultMessage += `\n\n${editResult.message}`;
+        resultMessage = [resultMessage, editResult.message].filter(Boolean).join("\n\n");
+      }
+
+      if (!resultMessage) {
+        throw new Error("The AI returned an empty response.");
       }
 
       // Add assistant response to chat
@@ -4651,12 +4697,12 @@ export default function Analysis() {
       console.error("Chat error:", err);
       let errorMessage = "An error occurred while processing your request.";
 
-      if (err.status === 401 || err.status === 403) {
-        errorMessage = "The AI backend rejected the Groq API key. Check GROQ_API_KEY in the server .env.";
+      if (err.code === "api_not_configured") {
+        errorMessage = API_NOT_CONFIGURED;
+      } else if (err.status === 401 || err.status === 403) {
+        errorMessage = "The AI provider rejected the API key. Check it in API settings.";
       } else if (err.status === 429) {
-        errorMessage = "Groq rate limit exceeded. Please wait a moment and try again.";
-      } else if (err.status === 500 && /GROQ_API_KEY/.test(err.message || "")) {
-        errorMessage = "GROQ_API_KEY is not configured on the AI backend.";
+        errorMessage = "AI provider rate limit exceeded. Please wait a moment and try again.";
       } else if (err.message?.includes("Failed to fetch")) {
         errorMessage = "Could not reach the AI backend. Is `npm run server` running on port 3001?";
       } else if (err.message) {
@@ -4935,11 +4981,14 @@ export default function Analysis() {
     );
   };
 
+  // Fills its parent and draws at the parent's real pixel size, so axis labels
+  // and markers keep their native size instead of being scaled down with the
+  // card. `width`/`height` are only the fallback before the first measurement.
   const TrendMini = ({
     data,
     baselineData = null,
-    width = 200,
-    height = 320,
+    width: fallbackWidth = 300,
+    height: fallbackHeight = 160,
     onSelectFrame,
     currentIndex,
     classifyKey,
@@ -4948,9 +4997,41 @@ export default function Analysis() {
     customPhases = null
   }) => {
     const [hoverIndex, setHoverIndex] = React.useState(null);
+    const chartBoxRef = useRef(null);
+    // Cards are re-created on every render, so remember each chart's last size
+    // to avoid a measure-then-redraw pass on every frame change.
+    const sizeKey = classifyKey || null;
+    const [measuredSize, setMeasuredSize] = React.useState(
+      () => (sizeKey && trendChartSizeCacheRef.current.get(sizeKey)) || null
+    );
+    React.useLayoutEffect(() => {
+      const box = chartBoxRef.current;
+      if (!box) return undefined;
+      const measure = () => {
+        const nextWidth = Math.round(box.clientWidth);
+        const nextHeight = Math.round(box.clientHeight);
+        if (nextWidth < 20 || nextHeight < 20) return;
+        const next = { width: nextWidth, height: nextHeight };
+        if (sizeKey) trendChartSizeCacheRef.current.set(sizeKey, next);
+        setMeasuredSize((prev) => (
+          prev && prev.width === nextWidth && prev.height === nextHeight ? prev : next
+        ));
+      };
+      measure();
+      if (typeof ResizeObserver === "undefined") return undefined;
+      const observer = new ResizeObserver(measure);
+      observer.observe(box);
+      return () => observer.disconnect();
+    }, [sizeKey]);
+    const width = measuredSize?.width || fallbackWidth;
+    const height = measuredSize?.height || fallbackHeight;
+    const chartBoxStyle = { position: "relative", flex: "1 1 auto", width: "100%", minHeight: "64px", minWidth: 0 };
+
     if (!data || data.length === 0) {
       return (
-        <div style={{ width, height, background: "#0b0b0b", borderRadius: "6px" }} />
+        <div ref={chartBoxRef} style={chartBoxStyle}>
+          <div style={{ position: "absolute", inset: 0, background: "#0b0b0b", borderRadius: "6px" }} />
+        </div>
       );
     }
 
@@ -5075,7 +5156,8 @@ export default function Analysis() {
       return bands;
     })();
 
-    const yTicks = Array.from({ length: 5 }, (_, i) => min + (i * range) / 4);
+    const yTickCount = plotHeight < 70 ? 2 : plotHeight < 120 ? 3 : 5;
+    const yTicks = Array.from({ length: yTickCount }, (_, i) => min + (i * range) / (yTickCount - 1));
 
     const idxRequested = Math.min(currentIndex, Math.max(0, safe.length - 1));
     const idx = nearestDefinedPointIndex(points, idxRequested);
@@ -5107,12 +5189,13 @@ export default function Analysis() {
     const contactY = contactPoint ? contactPoint.y : null;
 
     return (
+      <div ref={chartBoxRef} style={chartBoxStyle}>
       <svg
-        width="100%"
-        height="100%"
+        width={width}
+        height={height}
         viewBox={`0 0 ${width} ${height}`}
         preserveAspectRatio="xMidYMid meet"
-        style={{ display: "block", background: "#0b0b0b", borderRadius: "6px", cursor: "pointer" }}
+        style={{ position: "absolute", inset: 0, display: "block", background: "#0b0b0b", borderRadius: "6px", cursor: "pointer" }}
         onClick={(e) => {
           const rect = e.currentTarget.getBoundingClientRect();
           const xInViewBox = ((e.clientX - rect.left) / rect.width) * width;
@@ -5192,17 +5275,6 @@ export default function Analysis() {
             </g>
           );
         })}
-        <text
-          x="12"
-          y={margins.top + plotHeight / 2}
-          transform={`rotate(-90 12 ${margins.top + plotHeight / 2})`}
-          textAnchor="middle"
-          fontSize="11"
-          fill="#9ca3af"
-          fontFamily="monospace"
-        >
-          Value
-        </text>
         {baselinePoints.length > 1 && baselinePoints.slice(0, -1).map((p, i) => {
           const next = baselinePoints[i + 1];
           if (!p || !next) return null;
@@ -5320,6 +5392,7 @@ export default function Analysis() {
           </>
         )}
       </svg>
+      </div>
     );
   };
 
@@ -5330,10 +5403,10 @@ export default function Analysis() {
     return {
       display: "grid",
       gridTemplateColumns: "repeat(3, minmax(0, 1fr))",
-      gridTemplateRows: `repeat(${rowCount}, minmax(248px, 1fr))`,
+      gridTemplateRows: `repeat(${rowCount}, minmax(180px, 1fr))`,
       alignItems: "stretch",
       alignContent: "stretch",
-      gap: "10px",
+      gap: "8px",
       overflowY: "auto",
       overflowX: "hidden",
       paddingRight: "4px",
@@ -5547,9 +5620,6 @@ export default function Analysis() {
     const unit = METRIC_UNITS[metricKey] === "deg" ? "deg" : "m";
     const metricName = METRIC_LABELS[metricKey] || metricKey;
 
-    // Create a generic message without specific numeric directions - let the LLM make it user-friendly
-    const direction = value < targetMin ? "improve" : value > targetMax ? "adjust" : "refine";
-    const genericText = `Your ${metricName.toLowerCase()} needs improvement in the ${phaseLabel}. This affects your balance and technique effectiveness.`;
 
     return {
       metricKey,
@@ -5562,7 +5632,7 @@ export default function Analysis() {
       frameIndex,
       targetValue,
       phaseLabel,
-      text: genericText,
+      text: "",
       buttonLabel: `Apply Change`
     };
   };
@@ -5613,8 +5683,6 @@ export default function Analysis() {
     const unit = metric.type === "angle" ? "deg" : "m";
     const metricName = metric.label || metric.key;
 
-    // Create a generic message without specific numeric directions - let the LLM make it user-friendly
-    const genericText = `Your ${metricName.toLowerCase()} needs improvement in the ${phaseLabel}. This affects your balance and technique effectiveness.`;
 
     return {
       metricKey: metric.key,
@@ -5627,16 +5695,16 @@ export default function Analysis() {
       frameIndex,
       targetValue,
       phaseLabel,
-      text: genericText,
+      text: "",
       buttonLabel: `Apply on F${frameIndex + 1}`
     };
   };
 
+  // Resolves to { text } from the AI, or { error } — never locally written copy.
   const generateNaturalSuggestionText = useCallback(async (suggestion) => {
-    if (!suggestion) return "";
     // Back off after a rate limit so every metric card does not keep retrying.
     if (isSuggestionAgentBlocked()) {
-      return ensureTwoParagraphSuggestion(suggestion.text);
+      return { error: "AI provider rate limit exceeded. Re-save API settings to retry." };
     }
 
     const systemPrompt = buildSuggestionAgentSystemPrompt(directionalSemantics);
@@ -5644,13 +5712,17 @@ export default function Analysis() {
 
     try {
       const content = await callAiAgent("suggestion", { systemPrompt, humanPrompt });
-      return ensureTwoParagraphSuggestion(content, suggestion.text);
+      if (!hasProblemAndFix(content)) {
+        console.warn("Suggestion agent reply missing a fix:", content);
+        return { error: "The AI reply was incomplete (no problem and fix)." };
+      }
+      return { text: ensureTwoParagraphSuggestion(content) };
     } catch (err) {
       if (err.status === 429) {
         blockSuggestionAgentFor(60_000);
       }
       console.error("Suggestion agent error:", err);
-      return ensureTwoParagraphSuggestion(suggestion.text);
+      return { error: err.message?.includes("Failed to fetch") ? "Could not reach the AI backend." : err.message };
     }
   }, [directionalSemantics]);
 
@@ -5659,12 +5731,11 @@ export default function Analysis() {
     const key = buildSuggestionCacheKey(suggestion);
     if (!key) return suggestion;
     const generated = metricSuggestionTextMap[key];
-    const isLoading = !!metricSuggestionLoadingMap[key];
-    const resolvedText = generated || (isLoading ? "Generating coaching suggestion..." : suggestion.text);
     return {
       ...suggestion,
-      text: ensureTwoParagraphSuggestion(resolvedText, suggestion.text),
-      isLoading
+      text: generated?.text || "",
+      error: generated?.error || null,
+      isLoading: !!metricSuggestionLoadingMap[key]
     };
   };
 
@@ -5734,9 +5805,9 @@ export default function Analysis() {
       for (let index = 0; index < pending.length && !cancelled; index += 1) {
         const { key, suggestion } = pending[index];
         try {
-          const text = await generateNaturalSuggestionText(suggestion);
+          const result = await generateNaturalSuggestionText(suggestion);
           if (!cancelled) {
-            setMetricSuggestionTextMap((prev) => ({ ...prev, [key]: text }));
+            setMetricSuggestionTextMap((prev) => ({ ...prev, [key]: result }));
           }
         } finally {
           inFlightSuggestions.delete(key);
@@ -5767,8 +5838,18 @@ export default function Analysis() {
     generateNaturalSuggestionText
   ]);
 
+  const showToast = (message) => {
+    setToastMessage(message);
+    if (toastTimeoutRef.current) clearTimeout(toastTimeoutRef.current);
+    toastTimeoutRef.current = setTimeout(() => setToastMessage(null), 3000);
+  };
+
   const applySuggestionToSkeleton = (suggestion) => {
     if (!suggestion || !suggestion.metricKey) return;
+    if (!suggestion.text) {
+      showToast(suggestion.error ? `No AI change to apply: ${suggestion.error}` : "No AI change to apply.");
+      return;
+    }
     if (!skeletonFramesRef.current || skeletonFramesRef.current.length === 0) return;
 
     // Save to undo history before applying suggestion
@@ -5897,6 +5978,211 @@ export default function Analysis() {
     }, 3000);
   };
 
+  const metricCardStyle = (borderColor, background) => ({
+    display: "flex",
+    flexDirection: "column",
+    gap: "6px",
+    padding: "8px 8px 9px",
+    borderRadius: "8px",
+    background,
+    border: `2px solid ${borderColor}`,
+    color: "#eaeaea",
+    width: "100%",
+    minWidth: 0,
+    height: "100%",
+    minHeight: 0,
+    boxSizing: "border-box",
+    cursor: "pointer",
+    overflow: "hidden"
+  });
+
+  const metricIconButtonStyle = (tint) => ({
+    background: `rgba(${tint}, 0.2)`,
+    border: `1px solid rgba(${tint}, 0.45)`,
+    borderRadius: "6px",
+    padding: "3px 5px",
+    cursor: "pointer",
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "center",
+    flexShrink: 0
+  });
+
+  const MetricHelpIcon = ({ description, ranges }) => {
+    const [showTooltip, setShowTooltip] = React.useState(false);
+    const anchorRef = useRef(null);
+    return (
+      <span style={{ position: "relative", display: "inline-flex", flexShrink: 0 }} ref={anchorRef}>
+        <span
+          onMouseEnter={() => setShowTooltip(true)}
+          onMouseLeave={() => setShowTooltip(false)}
+          style={{
+            display: "inline-flex",
+            alignItems: "center",
+            justifyContent: "center",
+            width: "16px",
+            height: "16px",
+            borderRadius: "50%",
+            border: "1px solid #ffffff",
+            color: "#ffffff",
+            fontSize: "12px",
+            fontWeight: "bold",
+            cursor: "help"
+          }}
+        >
+          ?
+        </span>
+        {showTooltip && <Tooltip description={description} ranges={ranges} anchorRef={anchorRef} />}
+      </span>
+    );
+  };
+
+  // Header shared by built-in and custom metric cards: name + help + actions on
+  // the left, grade and value on the right, all on one row.
+  const MetricCardHeader = ({ label, description, ranges, grade, valueText, color, actions }) => (
+    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: "8px", minWidth: 0, flexShrink: 0 }}>
+      <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: "5px", minWidth: 0, flex: 1 }}>
+        <span style={{ fontWeight: 600, fontSize: "16px", lineHeight: 1.2, minWidth: 0, overflowWrap: "anywhere" }}>{label}</span>
+        {description && <MetricHelpIcon description={description} ranges={ranges} />}
+        {actions}
+      </div>
+      <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: "1px", fontWeight: 700, color, whiteSpace: "nowrap", flexShrink: 0, lineHeight: 1.2 }}>
+        <div style={{ fontSize: "15px" }}>{grade}</div>
+        <div style={{ fontSize: "14px", opacity: 0.92 }}>{valueText}</div>
+      </div>
+    </div>
+  );
+
+  // "Show Suggestion" / apply buttons. The bubble is fixed-positioned so the
+  // scrolling metric grid can't clip it, and it opens above the card when there
+  // is room, otherwise below.
+  const MetricSuggestionActions = ({ suggestion, onApplySuggestion, lockApplyWhileLoading = false }) => {
+    const [bubbleAnchor, setBubbleAnchor] = React.useState(null);
+    if (!suggestion) return null;
+    const isLoading = !!suggestion.isLoading;
+    const applyDisabled = lockApplyWhileLoading && isLoading;
+    const suggestionSections = splitSuggestionSections(suggestion.text);
+    const buttonStyle = {
+      flex: "1 1 auto",
+      minWidth: 0,
+      padding: "6px",
+      borderRadius: "6px",
+      fontSize: "12px",
+      fontWeight: 700,
+      whiteSpace: "nowrap",
+      overflow: "hidden",
+      textOverflow: "ellipsis"
+    };
+
+    let bubbleStyle = null;
+    if (bubbleAnchor && !isLoading) {
+      const viewportWidth = window.innerWidth;
+      const viewportHeight = window.innerHeight;
+      const bubbleWidth = Math.min(380, viewportWidth - 24);
+      const left = Math.max(12, Math.min(bubbleAnchor.left, viewportWidth - bubbleWidth - 12));
+      const spaceAbove = bubbleAnchor.top - 12;
+      const spaceBelow = viewportHeight - bubbleAnchor.bottom - 12;
+      const openAbove = spaceAbove >= 160 || spaceAbove >= spaceBelow;
+      bubbleStyle = {
+        position: "fixed",
+        left: `${left}px`,
+        width: `${bubbleWidth}px`,
+        maxHeight: `${Math.max(120, Math.min(260, (openAbove ? spaceAbove : spaceBelow) - 8))}px`,
+        ...(openAbove
+          ? { bottom: `${viewportHeight - bubbleAnchor.top + 8}px` }
+          : { top: `${bubbleAnchor.bottom + 8}px` }),
+        overflowY: "auto",
+        background: "#121212",
+        border: "1px solid #3a3a3a",
+        borderRadius: "8px",
+        padding: "10px 12px",
+        color: "#d6d6d6",
+        fontSize: "15px",
+        lineHeight: 1.45,
+        whiteSpace: "pre-line",
+        boxShadow: "0 6px 20px rgba(0, 0, 0, 0.45)",
+        zIndex: 200,
+        cursor: "default"
+      };
+    }
+
+    return (
+      <div onClick={(e) => e.stopPropagation()} style={{ display: "flex", gap: "6px", alignItems: "center", flexShrink: 0, minWidth: 0 }}>
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            if (isLoading) return;
+            if (bubbleAnchor) {
+              setBubbleAnchor(null);
+              return;
+            }
+            const rect = e.currentTarget.parentElement.getBoundingClientRect();
+            setBubbleAnchor({ left: rect.left, top: rect.top, bottom: rect.bottom });
+          }}
+          disabled={isLoading}
+          title={isLoading ? "Generating..." : "Show suggestion"}
+          style={{
+            ...buttonStyle,
+            background: "#3b3b3b",
+            color: "#fff",
+            border: "1px solid #555",
+            cursor: isLoading ? "not-allowed" : "pointer"
+          }}
+        >
+          {isLoading ? "Generating..." : "Suggestion"}
+        </button>
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            if (applyDisabled) return;
+            if (onApplySuggestion) onApplySuggestion(suggestion);
+          }}
+          disabled={applyDisabled}
+          title={suggestion.buttonLabel}
+          style={{
+            ...buttonStyle,
+            background: applyDisabled ? "#3b3b3b" : "linear-gradient(135deg, #1aff8c, #b7ff9a)",
+            color: applyDisabled ? "#999" : "#000",
+            border: "1px solid transparent",
+            cursor: applyDisabled ? "not-allowed" : "pointer"
+          }}
+        >
+          {suggestion.buttonLabel}
+        </button>
+        {bubbleStyle && (
+          <div onClick={(e) => e.stopPropagation()} style={bubbleStyle}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "4px" }}>
+              <div style={{ fontSize: "13px", fontWeight: 700, color: suggestion.error ? "#ff9b9b" : "#b7ff9a", letterSpacing: "0.3px" }}>
+                {suggestion.error ? "Error" : "Problem"}
+              </div>
+              <button
+                type="button"
+                onClick={() => setBubbleAnchor(null)}
+                title="Close"
+                style={{ background: "transparent", border: "none", color: "#888", cursor: "pointer", display: "flex", padding: 0 }}
+              >
+                <X size={14} />
+              </button>
+            </div>
+            <div style={{ marginBottom: suggestionSections.suggestion ? "8px" : 0, whiteSpace: "pre-line" }}>
+              {suggestion.error || suggestionSections.problem}
+            </div>
+            {suggestionSections.suggestion && (
+              <>
+                <div style={{ fontSize: "13px", fontWeight: 700, color: "#b7ff9a", letterSpacing: "0.3px", marginBottom: "4px" }}>
+                  Suggestion
+                </div>
+                <div style={{ whiteSpace: "pre-line" }}>{suggestionSections.suggestion}</div>
+              </>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  };
+
   const MetricCard = ({
     param,
     value,
@@ -5910,206 +6196,44 @@ export default function Analysis() {
     suggestion = null,
     onApplySuggestion = null
   }) => {
-    const [showTooltip, setShowTooltip] = React.useState(false);
-    const [showSuggestionBubble, setShowSuggestionBubble] = React.useState(false);
-    const tooltipAnchorRef = useRef(null);
-    const suggestionSections = splitSuggestionSections(suggestion?.text);
     const borderColor = gradeBaseColor(grade);
     const bgColor = gradeBgColor(grade);
 
     return (
       <div
         onClick={() => param.key && handleMetricClick(param.key)}
-        style={{
-          display: "flex",
-          flexDirection: "column",
-          gap: "8px",
-          padding: "12px 10px",
-          borderRadius: "8px",
-          background: isSelected ? `${borderColor}44` : bgColor,
-          border: `2px solid ${borderColor}`,
-          color: "#eaeaea",
-          width: "100%",
-          minWidth: 0,
-          height: "100%",
-          minHeight: "248px",
-          boxSizing: "border-box",
-          cursor: "pointer",
-          overflow: "visible"
-        }}
+        style={metricCardStyle(borderColor, isSelected ? `${borderColor}44` : bgColor)}
       >
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", fontSize: "18px", gap: "8px", minWidth: 0 }}>
-          <span style={{ fontWeight: 600, display: "flex", alignItems: "center", gap: "6px", minWidth: 0, flex: 1 }}>
-            {param.label}
-            {description && (
-              <div style={{ position: "relative" }} ref={tooltipAnchorRef}>
-                <span
-                  onMouseEnter={() => setShowTooltip(true)}
-                  onMouseLeave={() => setShowTooltip(false)}
-                  style={{
-                    display: "inline-flex",
-                    alignItems: "center",
-                    justifyContent: "center",
-                    width: "16px",
-                    height: "16px",
-                    borderRadius: "50%",
-                    border: "1px solid #ffffff",
-                    color: "#ffffff",
-                    fontSize: "13px",
-                    fontWeight: "bold",
-                    cursor: "help"
-                  }}
-                >
-                  ?
-                </span>
-                {showTooltip && <Tooltip description={description} ranges={ranges} anchorRef={tooltipAnchorRef} />}
-              </div>
-            )}
-          </span>
-          <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-start", gap: "2px", fontWeight: 700, color: borderColor, whiteSpace: "nowrap", flexShrink: 0, textAlign: "left" }}>
-            <div style={{ fontSize: "18px" }}>{grade}</div>
-            <div style={{ fontSize: "17px", opacity: 0.92 }}>{value}</div>
-          </div>
-        </div>
-        <div style={{ display: "flex", justifyContent: "flex-end", alignItems: "center", gap: "6px", fontWeight: 600, color: borderColor, whiteSpace: "nowrap", flexShrink: 0 }}>
-          <button
-            onClick={(e) => {
-              e.stopPropagation();
-              if (onEdit) onEdit();
-            }}
-            style={{
-              background: "rgba(59, 130, 246, 0.2)",
-              border: "1px solid rgba(59, 130, 246, 0.45)",
-              borderRadius: "6px",
-              padding: "4px 6px",
-              cursor: "pointer",
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "center"
-            }}
-            title="Edit metric"
-          >
-            <Pencil size={13} color="#93c5fd" />
-          </button>
-        </div>
+        <MetricCardHeader
+          label={param.label}
+          description={description}
+          ranges={ranges}
+          grade={grade}
+          valueText={value}
+          color={borderColor}
+          actions={(
+            <button
+              onClick={(e) => {
+                e.stopPropagation();
+                if (onEdit) onEdit();
+              }}
+              style={metricIconButtonStyle("59, 130, 246")}
+              title="Edit metric"
+            >
+              <Pencil size={12} color="#93c5fd" />
+            </button>
+          )}
+        />
         <TrendMini
           data={series}
           baselineData={baselineSeries}
-          width={300}
-          height={200}
           onSelectFrame={(frame) => setCurrentFrameIndex(frame)}
           currentIndex={currentFrameIndex}
           classifyKey={param.classifyKey}
           markerIndex={backliftFrameIndex}
           contactIndex={contactFrameIndex}
         />
-        {suggestion && (
-          <div
-            onClick={(e) => e.stopPropagation()}
-            style={{
-              border: "1px solid #2d2d2d",
-              background: "rgba(0,0,0,0.22)",
-              borderRadius: "8px",
-              padding: "8px",
-              display: "flex",
-              flexDirection: "row",
-              alignItems: "flex-start",
-              justifyContent: "space-between",
-              gap: "8px",
-              width: "100%",
-              boxSizing: "border-box",
-              minHeight: "40px",
-              maxHeight: "120px",
-              overflow: "visible"
-            }}
-          >
-            <div style={{ position: "relative", flexShrink: 0 }}>
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  if (!suggestion.isLoading) {
-                    setShowSuggestionBubble((prev) => !prev);
-                  }
-                }}
-                disabled={!!suggestion.isLoading}
-                style={{
-                  flexShrink: 0,
-                  padding: "6px 10px",
-                  background: "#3b3b3b",
-                  color: "#fff",
-                  border: "1px solid #555",
-                  borderRadius: "6px",
-                  cursor: suggestion.isLoading ? "not-allowed" : "pointer",
-                  fontSize: "13px",
-                  fontWeight: 700,
-                  whiteSpace: "nowrap"
-                }}
-              >
-                {suggestion.isLoading ? "Generating..." : "Show Suggestion"}
-              </button>
-              {showSuggestionBubble && !suggestion.isLoading && (
-                <div
-                  onClick={(e) => e.stopPropagation()}
-                  style={{
-                    position: "absolute",
-                    left: "calc(100% + 8px)",
-                    top: "50%",
-                    transform: "translateY(-50%)",
-                    width: "min(380px, 48vw)",
-                    maxHeight: "220px",
-                    overflowY: "auto",
-                    background: "#121212",
-                    border: "1px solid #3a3a3a",
-                    borderRadius: "8px",
-                    padding: "10px 12px",
-                    color: "#d6d6d6",
-                    fontSize: "15px",
-                    lineHeight: 1.45,
-                    whiteSpace: "pre-line",
-                    boxShadow: "0 6px 20px rgba(0, 0, 0, 0.45)",
-                    zIndex: 50
-                  }}
-                >
-                  <div style={{ fontSize: "13px", fontWeight: 700, color: "#b7ff9a", letterSpacing: "0.3px", marginBottom: "4px" }}>
-                    Problem
-                  </div>
-                  <div style={{ marginBottom: suggestionSections.suggestion ? "8px" : 0, whiteSpace: "pre-line" }}>
-                    {suggestionSections.problem || suggestion.text}
-                  </div>
-                  {suggestionSections.suggestion && (
-                    <>
-                      <div style={{ fontSize: "13px", fontWeight: 700, color: "#b7ff9a", letterSpacing: "0.3px", marginBottom: "4px" }}>
-                        Suggestion
-                      </div>
-                      <div style={{ whiteSpace: "pre-line" }}>{suggestionSections.suggestion}</div>
-                    </>
-                  )}
-                </div>
-              )}
-            </div>
-            <button
-              onClick={(e) => {
-                e.stopPropagation();
-                if (onApplySuggestion) onApplySuggestion(suggestion);
-              }}
-              style={{
-                alignSelf: "center",
-                flexShrink: 0,
-                padding: "6px 10px",
-                background: "#1aff8c",
-                color: "#000",
-                border: "none",
-                borderRadius: "6px",
-                cursor: "pointer",
-                fontSize: "13px",
-                fontWeight: 700
-              }}
-            >
-              {suggestion.buttonLabel}
-            </button>
-          </div>
-        )}
+        <MetricSuggestionActions suggestion={suggestion} onApplySuggestion={onApplySuggestion} />
       </div>
     );
   };
@@ -6452,7 +6576,7 @@ export default function Analysis() {
         width: "100%",
         minWidth: 0,
         height: "100%",
-        minHeight: "248px",
+        minHeight: 0,
         boxSizing: "border-box",
         cursor: "pointer",
         transition: "all 0.2s ease"
@@ -6466,7 +6590,7 @@ export default function Analysis() {
         e.currentTarget.style.borderColor = "#1aff8c55";
       }}
     >
-      <Plus size={36} strokeWidth={1.5} />
+      <Plus size={30} strokeWidth={1.5} />
       <span style={{ fontSize: "15px", fontWeight: 600 }}>Add Custom Metric</span>
     </div>
   );
@@ -6485,8 +6609,8 @@ export default function Analysis() {
     };
 
     return (
-      <div style={{ position: "relative", width: "200px", height: "320px", background: "#0a0a0a", borderRadius: "8px", margin: "0 auto" }}>
-        <svg width="200" height="320" viewBox="0 0 200 320">
+      <div style={{ position: "relative", width: "200px", flexShrink: 0, background: "#0a0a0a", borderRadius: "8px", paddingBottom: "8px" }}>
+        <svg width="200" height="320" viewBox="0 0 200 320" style={{ display: "block" }}>
           {/* Draw bones */}
           {SKELETON_DISPLAY_BONES.map(([a, b], idx) => {
             const pA = SKELETON_DISPLAY_POINTS[a];
@@ -6562,12 +6686,8 @@ export default function Analysis() {
         </svg>
 
         <div style={{
-          position: "absolute",
-          bottom: "8px",
-          left: "0",
-          right: "0",
           textAlign: "center",
-          fontSize: "18px",
+          fontSize: "14px",
           color: "#888"
         }}>
           Select {requiredPoints} points ({selectedPoints.length}/{requiredPoints})
@@ -6599,9 +6719,9 @@ export default function Analysis() {
               onClick={() => onPhaseToggle(phase.key)}
               style={{
                 flex: 1,
-                padding: "14px 10px",
+                padding: "9px 8px",
                 textAlign: "center",
-                fontSize: "18px",
+                fontSize: "14px",
                 fontWeight: isSelected ? 600 : 400,
                 color: isSelected ? "#000" : "#ffffff",
                 background: isSelected ? "#1aff8c" : "transparent",
@@ -6629,10 +6749,6 @@ export default function Analysis() {
     suggestion = null,
     onApplySuggestion = null
   }) => {
-    const [showTooltip, setShowTooltip] = React.useState(false);
-    const [showSuggestionBubble, setShowSuggestionBubble] = React.useState(false);
-    const tooltipAnchorRef = useRef(null);
-    const suggestionSections = splitSuggestionSections(suggestion?.text);
     const grade = classifyCustomMetric(metric, value);
     const borderColor = gradeBaseColor(grade);
     const bgColor = gradeBgColor(grade);
@@ -6656,102 +6772,42 @@ export default function Analysis() {
     return (
       <div
         onClick={() => handleMetricClick(metric.key)}
-        style={{
-          display: "flex",
-          flexDirection: "column",
-          gap: "8px",
-          padding: "12px 10px",
-          borderRadius: "8px",
-          background: selectedMetric === metric.key ? `${borderColor}44` : bgColor,
-          border: `2px solid ${borderColor}`,
-          color: "#eaeaea",
-          width: "100%",
-          minWidth: 0,
-          height: "100%",
-          minHeight: "248px",
-          boxSizing: "border-box",
-          cursor: "pointer",
-          overflow: "visible"
-        }}
+        style={metricCardStyle(borderColor, selectedMetric === metric.key ? `${borderColor}44` : bgColor)}
       >
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", fontSize: "15px", gap: "8px", minWidth: 0 }}>
-          <span style={{ fontWeight: 600, display: "flex", alignItems: "center", gap: "6px", minWidth: 0, flex: 1 }}>
-            {metric.label}
-            <div style={{ position: "relative" }} ref={tooltipAnchorRef}>
-              <span
-                onMouseEnter={() => setShowTooltip(true)}
-                onMouseLeave={() => setShowTooltip(false)}
-                style={{
-                  display: "inline-flex",
-                  alignItems: "center",
-                  justifyContent: "center",
-                  width: "16px",
-                  height: "16px",
-                  borderRadius: "50%",
-                  border: "1px solid #ffffff",
-                  color: "#ffffff",
-                  fontSize: "13px",
-                  fontWeight: "bold",
-                  cursor: "help"
+        <MetricCardHeader
+          label={metric.label}
+          description={tooltipDescription}
+          ranges={customRanges}
+          grade={grade}
+          valueText={value !== null ? `${value.toFixed(2)} ${metric.unit}` : "N/A"}
+          color={borderColor}
+          actions={(
+            <>
+              <button
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (onEdit) onEdit(metric, target);
                 }}
+                style={metricIconButtonStyle("59, 130, 246")}
+                title="Edit metric"
               >
-                ?
-              </span>
-              {showTooltip && <Tooltip description={tooltipDescription} ranges={customRanges} anchorRef={tooltipAnchorRef} />}
-            </div>
-          </span>
-
-          <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-start", gap: "2px", fontWeight: 700, color: borderColor, whiteSpace: "nowrap", flexShrink: 0, textAlign: "left" }}>
-            <div style={{ fontSize: "15px" }}>{grade}</div>
-            <div style={{ fontSize: "14px", opacity: 0.92 }}>{value !== null ? `${value.toFixed(2)} ${metric.unit}` : "N/A"}</div>
-          </div>
-        </div>
-
-        <div style={{ display: "flex", justifyContent: "flex-end", alignItems: "center", gap: "6px", fontWeight: 600, color: borderColor, whiteSpace: "nowrap", flexShrink: 0 }}>
-          <button
-            onClick={(e) => {
-              e.stopPropagation();
-              if (onEdit) onEdit(metric, target);
-            }}
-            style={{
-              background: "rgba(59, 130, 246, 0.2)",
-              border: "1px solid rgba(59, 130, 246, 0.45)",
-              borderRadius: "6px",
-              padding: "4px 6px",
-              cursor: "pointer",
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "center"
-            }}
-            title="Edit metric"
-          >
-            <Pencil size={13} color="#93c5fd" />
-          </button>
-          <button
-            onClick={(e) => {
-              e.stopPropagation();
-              onDelete(metric.key, target);
-            }}
-            style={{
-              background: "rgba(255, 92, 92, 0.2)",
-              border: "1px solid rgba(255, 92, 92, 0.4)",
-              borderRadius: "6px",
-              padding: "4px 6px",
-              cursor: "pointer",
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "center"
-            }}
-            title="Delete metric"
-          >
-            <Trash2 size={14} color="#ff5c5c" />
-          </button>
-        </div>
-
+                <Pencil size={12} color="#93c5fd" />
+              </button>
+              <button
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onDelete(metric.key, target);
+                }}
+                style={metricIconButtonStyle("255, 92, 92")}
+                title="Delete metric"
+              >
+                <Trash2 size={12} color="#ff5c5c" />
+              </button>
+            </>
+          )}
+        />
         <TrendMini
           data={series}
-          width={300}
-          height={170}
           onSelectFrame={(frame) => setCurrentFrameIndex(frame)}
           currentIndex={currentIndex}
           classifyKey={metric.key}
@@ -6759,121 +6815,10 @@ export default function Analysis() {
           contactIndex={contactFrameIndex}
           customPhases={metric.phases}
         />
-        {suggestion && (
-          <div
-            onClick={(e) => e.stopPropagation()}
-            style={{
-              border: "1px solid #2d2d2d",
-              background: "rgba(0,0,0,0.22)",
-              borderRadius: "8px",
-              padding: "8px",
-              display: "flex",
-              flexDirection: "row",
-              alignItems: "flex-start",
-              justifyContent: "space-between",
-              gap: "8px",
-              width: "100%",
-              boxSizing: "border-box",
-              minHeight: "40px",
-              maxHeight: "120px",
-              overflow: "visible"
-            }}
-          >
-            <div style={{ position: "relative", flexShrink: 0 }}>
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  if (!suggestion.isLoading) {
-                    setShowSuggestionBubble((prev) => !prev);
-                  }
-                }}
-                disabled={!!suggestion.isLoading}
-                style={{
-                  flexShrink: 0,
-                  padding: "6px 10px",
-                  background: "#3b3b3b",
-                  color: "#fff",
-                  border: "1px solid #555",
-                  borderRadius: "6px",
-                  fontSize: "13px",
-                  fontWeight: 700,
-                  cursor: suggestion.isLoading ? "not-allowed" : "pointer",
-                  whiteSpace: "nowrap",
-                  flexShrink: 0
-                }}
-              >
-                {suggestion.isLoading ? "Generating..." : "Show Suggestion"}
-              </button>
-              {showSuggestionBubble && !suggestion.isLoading && (
-                <div
-                  onClick={(e) => e.stopPropagation()}
-                  style={{
-                    position: "absolute",
-                    left: "calc(100% + 8px)",
-                    top: "50%",
-                    transform: "translateY(-50%)",
-                    width: "min(380px, 48vw)",
-                    maxHeight: "220px",
-                    overflowY: "auto",
-                    background: "#121212",
-                    border: "1px solid #3a3a3a",
-                    borderRadius: "8px",
-                    padding: "10px 12px",
-                    color: "#d6d6d6",
-                    fontSize: "15px",
-                    lineHeight: 1.45,
-                    whiteSpace: "pre-line",
-                    boxShadow: "0 6px 20px rgba(0, 0, 0, 0.45)",
-                    zIndex: 50
-                  }}
-                >
-                  <div style={{ fontSize: "13px", fontWeight: 700, color: "#b7ff9a", letterSpacing: "0.3px", marginBottom: "4px" }}>
-                    Problem
-                  </div>
-                  <div style={{ marginBottom: suggestionSections.suggestion ? "8px" : 0, whiteSpace: "pre-line" }}>
-                    {suggestionSections.problem || suggestion.text}
-                  </div>
-                  {suggestionSections.suggestion && (
-                    <>
-                      <div style={{ fontSize: "13px", fontWeight: 700, color: "#b7ff9a", letterSpacing: "0.3px", marginBottom: "4px" }}>
-                        Suggestion
-                      </div>
-                      <div style={{ whiteSpace: "pre-line" }}>{suggestionSections.suggestion}</div>
-                    </>
-                  )}
-                </div>
-              )}
-            </div>
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                if (onApplySuggestion) onApplySuggestion(suggestion);
-              }}
-              disabled={!!suggestion.isLoading}
-              style={{
-                alignSelf: "center",
-                background: suggestion.isLoading ? "#3b3b3b" : "linear-gradient(135deg, #1aff8c, #b7ff9a)",
-                color: suggestion.isLoading ? "#999" : "#000",
-                border: "none",
-                borderRadius: "6px",
-                padding: "6px 10px",
-                fontSize: "13px",
-                fontWeight: 700,
-                cursor: suggestion.isLoading ? "not-allowed" : "pointer",
-                whiteSpace: "nowrap",
-                flexShrink: 0
-              }}
-            >
-              {suggestion.buttonLabel}
-            </button>
-          </div>
-        )}
+        <MetricSuggestionActions suggestion={suggestion} onApplySuggestion={onApplySuggestion} lockApplyWhileLoading />
       </div>
     );
   };
-
 
 
   const isBodyInfoMissing = !heightCm || !weightKg;
@@ -6928,6 +6873,13 @@ export default function Analysis() {
   const addMetricRangeError = validateCustomMetricRanges(newMetricData.ranges);
   const upperGridItemCount = UPPER_BODY_CONFIG.length + customUpperMetrics.length + 1;
   const lowerGridItemCount = LOWER_BODY_CONFIG.length + customLowerMetrics.length + 1;
+  // Detected people are shown as anonymous player slots ("Player_001"), never by
+  // the example's real name, so the UI doesn't imply the batter was identified.
+  // The underlying id is unchanged because caches and saved works key off it.
+  const personDisplayName = (personId) => {
+    const index = people.indexOf(personId);
+    return `Player_${String((index >= 0 ? index : 0) + 1).padStart(3, "0")}`;
+  };
   const analyzeButtonLabel = !person
     ? "Select a detected person"
     : !shot
@@ -6938,12 +6890,70 @@ export default function Analysis() {
           ? "Select camera view"
           : isBodyInfoMissing
             ? "Enter height & weight"
-            : `Analyze ${person.toUpperCase()}`;
+            : `Analyze ${personDisplayName(person)}`;
+  const showMetrics = showingSkeletonView && hasAnalyzed;
+  const panelStyle = {
+    background: "#1a1a1a",
+    border: "2px solid #333",
+    borderRadius: "12px",
+    padding: "14px 16px",
+    display: "flex",
+    flexDirection: "column",
+    gap: "10px",
+    minWidth: 0,
+    minHeight: 0
+  };
+  const panelTitleStyle = { margin: 0, fontSize: "22px", lineHeight: 1.15 };
+  const fieldStyle = { padding: "8px", background: "#2a2a2a", color: "#fff", border: "1px solid #444", borderRadius: "6px", fontSize: "14px", minWidth: 0, width: "100%" };
+  const selectStyle = {
+    ...fieldStyle,
+    appearance: "none",
+    WebkitAppearance: "none",
+    MozAppearance: "none",
+    paddingRight: "30px",
+    cursor: "pointer",
+    backgroundImage: `url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%23bbbbbb' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E")`,
+    backgroundRepeat: "no-repeat",
+    backgroundPosition: "right 10px center",
+    backgroundSize: "12px",
+  };
+  const frameControlStyle = { padding: "7px 10px", background: "#444", color: "#fff", border: "none", borderRadius: "6px", cursor: "pointer", fontSize: "14px", lineHeight: "1", flexShrink: 0 };
+  const skeletonActionStyle = { padding: "7px 10px", border: "none", borderRadius: "8px", cursor: "pointer", fontSize: "13px", fontWeight: 700, whiteSpace: "nowrap" };
 
   return (
-    <div style={{ background: "#0a0a0a", height: "100vh", padding: "14px", color: "#b7ff9a", display: "flex", flexDirection: "column", gap: "14px", overflow: "hidden", boxSizing: "border-box" }}>
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexShrink: 0 }}>
-        <h1 style={{ margin: 0 }}>PoseForge</h1>
+    <div style={{ background: "#0a0a0a", height: "100vh", padding: "10px 14px 12px", color: "#b7ff9a", display: "flex", flexDirection: "column", gap: "10px", overflow: "hidden", boxSizing: "border-box" }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "8px 24px", flexShrink: 0 }}>
+        <h1 style={{ margin: 0, fontSize: "28px", lineHeight: 1.1 }}>PoseForge</h1>
+        {showMetrics && (
+          <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "8px 18px" }}>
+            {[
+              { label: "Baseline", isBaseline: true },
+              { label: "Elite", color: "#1aff8c" },
+              { label: "Great", color: "#7CFF9E" },
+              { label: "Good", color: "#FFD166" },
+              { label: "Average", color: "#FFA500" },
+              { label: "Poor", color: "#FF5C5C" }
+            ].map((item) => (
+              <div key={item.label} style={{ display: "flex", alignItems: "center", gap: "7px" }}>
+                {item.isBaseline ? (
+                  <div style={{ width: "20px", height: "0px", borderTop: "3px dashed #e5e7eb", opacity: 0.95 }} />
+                ) : (
+                  <div style={{ width: "14px", height: "14px", borderRadius: "4px", backgroundColor: item.color, boxShadow: `0 0 8px ${item.color}66` }} />
+                )}
+                <div style={{ color: "#fff", fontSize: "14px", fontWeight: 700, letterSpacing: "0.2px" }}>{item.label}</div>
+              </div>
+            ))}
+            <div style={{ width: "1px", height: "18px", background: "#505050" }} />
+            <div style={{ display: "flex", alignItems: "center", gap: "7px" }}>
+              <div style={{ width: "13px", height: "13px", borderRadius: "50%", backgroundColor: "#a855f7", boxShadow: "0 0 8px rgba(168,85,247,0.55)" }} />
+              <div style={{ color: "#fff", fontSize: "14px", fontWeight: 700, letterSpacing: "0.2px" }}>Backlift</div>
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: "7px" }}>
+              <div style={{ width: "13px", height: "13px", borderRadius: "50%", backgroundColor: "#ec4899", boxShadow: "0 0 8px rgba(236,72,153,0.55)" }} />
+              <div style={{ color: "#fff", fontSize: "14px", fontWeight: 700, letterSpacing: "0.2px" }}>Contact</div>
+            </div>
+          </div>
+        )}
       </div>
 
       {isExampleDialogOpen && (
@@ -7077,14 +7087,110 @@ export default function Analysis() {
         </div>
       )}
 
-      <div style={{ display: "grid", gridTemplateColumns: "320px 1fr 1fr", gap: "14px", flexShrink: 0 }}>
-        <div style={{ background: "#1a1a1a", border: "2px solid #333", borderRadius: "12px", padding: "20px", display: "flex", flexDirection: "column", gap: "12px" }}>
-          <h2 style={{ margin: 0, fontSize: "24px" }}>Video Details</h2>
+      {isApiDialogOpen && (
+        <div style={{ position: "fixed", inset: 0, background: "rgba(0, 0, 0, 0.82)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 1000, padding: "24px" }}>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              saveAiConfig(apiDraft);
+              // Regenerate suggestions with the new key/model.
+              setMetricSuggestionTextMap({});
+              blockSuggestionAgentFor(0);
+              setIsApiDialogOpen(false);
+            }}
+            style={{ background: "#131313", border: "2px solid #2f3a33", borderRadius: "16px", padding: "24px", width: "min(520px, 100%)", display: "flex", flexDirection: "column", gap: "14px", boxShadow: "0 24px 60px rgba(0, 0, 0, 0.6)" }}
+          >
+            <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: "16px" }}>
+              <div>
+                <h2 style={{ margin: 0, fontSize: "24px" }}>API settings</h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsApiDialogOpen(false)}
+                title="Close"
+                style={{ display: "flex", alignItems: "center", justifyContent: "center", width: "34px", height: "34px", borderRadius: "50%", background: "#222", color: "#b7ff9a", border: "1px solid #333", cursor: "pointer", flexShrink: 0 }}
+              >
+                <X size={18} />
+              </button>
+            </div>
+            <label style={{ display: "flex", flexDirection: "column", gap: "6px", fontSize: "14px", fontWeight: 600 }}>
+              API_KEY
+              <input
+                type="password"
+                autoComplete="off"
+                value={apiDraft.apiKey}
+                onChange={(e) => setApiDraft((prev) => ({ ...prev, apiKey: e.target.value }))}
+                placeholder="sk-... / gsk_... / AIza..."
+                style={fieldStyle}
+              />
+            </label>
+            <label style={{ display: "flex", flexDirection: "column", gap: "6px", fontSize: "14px", fontWeight: 600 }}>
+              MODEL
+              <input
+                type="text"
+                value={apiDraft.model}
+                onChange={(e) => setApiDraft((prev) => ({ ...prev, model: e.target.value }))}
+                placeholder="provider/model-name"
+                style={fieldStyle}
+              />
+            </label>
+            <div style={{ fontSize: "13px", color: "#9fb0a6", display: "flex", flexWrap: "wrap", gap: "6px", alignItems: "center" }}>
+              Examples:
+              {["groq/openai/gpt-oss-120b", "openai/gpt-4o-mini", "anthropic/claude-sonnet-5-5", "gemini/gemini-2.5-flash"].map((example) => (
+                <button
+                  key={example}
+                  type="button"
+                  onClick={() => setApiDraft((prev) => ({ ...prev, model: example }))}
+                  style={{ background: "#222", border: "1px solid #333", borderRadius: "6px", color: "#d6d6d6", padding: "3px 8px", fontSize: "12px", cursor: "pointer", fontFamily: "monospace" }}
+                >
+                  {example}
+                </button>
+              ))}
+            </div>
+            <button
+              type="submit"
+              disabled={!apiDraft.apiKey.trim() || !apiDraft.model.trim()}
+              style={{ padding: "10px", background: apiDraft.apiKey.trim() && apiDraft.model.trim() ? "linear-gradient(135deg, #1aff8c, #b7ff9a)" : "#333", color: apiDraft.apiKey.trim() && apiDraft.model.trim() ? "#000" : "#666", border: "none", borderRadius: "8px", fontWeight: 700, cursor: apiDraft.apiKey.trim() && apiDraft.model.trim() ? "pointer" : "not-allowed", fontSize: "16px" }}
+            >
+              Save
+            </button>
+          </form>
+        </div>
+      )}
+
+      {toastMessage && (
+        <div role="status" style={{ position: "fixed", bottom: "24px", left: "50%", transform: "translateX(-50%)", background: "#2a1414", border: "1px solid #4d2020", color: "#ff9b9b", borderRadius: "8px", padding: "10px 14px", fontSize: "14px", zIndex: 1100, boxShadow: "0 6px 20px rgba(0, 0, 0, 0.45)", maxWidth: "min(520px, 90vw)" }}>
+          {toastMessage}
+        </div>
+      )}
+
+      <div style={{
+        display: "grid",
+        gridTemplateColumns: "minmax(250px, 290px) minmax(0, 1.5fr) minmax(350px, 1fr) minmax(220px, 0.85fr)",
+        gap: "12px",
+        flex: "0 0 clamp(368px, 35vh, 480px)",
+        minHeight: 0
+      }}>
+        <div className="analysis-scroll" style={{ ...panelStyle, overflowY: "auto", justifyContent: showMetrics ? "space-between" : "flex-start" }}>
+          <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", gap: "8px" }}>
+            <h2 style={panelTitleStyle}>Video Details</h2>
+            <button
+              type="button"
+              onClick={() => {
+                setApiDraft(getAiConfig());
+                setIsApiDialogOpen(true);
+              }}
+              style={{ background: "none", border: "none", padding: 0, color: "#2b5fd9", textDecoration: "underline", cursor: "pointer", fontSize: "14px", fontWeight: 600, whiteSpace: "nowrap" }}
+            >
+              API settings
+            </button>
+          </div>
 
           <button
             onClick={() => setIsExampleDialogOpen(true)}
             style={{
-              padding: "12px",
+              padding: "10px",
+              flexShrink: 0,
               background: "linear-gradient(135deg, #1aff8c, #b7ff9a)",
               color: "#000",
               border: "none",
@@ -7094,14 +7200,8 @@ export default function Analysis() {
               fontSize: "16px"
             }}
           >
-            Upload Video
+            Select Video
           </button>
-          {activeExample && (
-            <div style={{ fontSize: "13px", color: "#9fb0a6" }}>
-              Example: <span style={{ color: "#b7ff9a", fontWeight: 600 }}>{activeExample.label}</span>
-            </div>
-          )}
-
           {/* Video upload is disabled while the app runs on pre-saved examples.
           <input
             ref={fileInputRef}
@@ -7115,8 +7215,8 @@ export default function Analysis() {
           {people.length > 0 && (
             <>
               <div>
-                <h3 style={{ margin: "4px 0 8px 0", fontSize: "18px" }}>Persons Detected</h3>
-                <div style={{ display: "flex", flexDirection: "column", gap: "8px", maxHeight: "150px", overflowY: "auto", paddingRight: "2px" }}>
+                <h3 style={{ margin: "0 0 6px 0", fontSize: "16px" }}>Persons Detected</h3>
+                <div style={{ display: "flex", flexDirection: "column", gap: "6px", maxHeight: "96px", overflowY: "auto", paddingRight: "2px" }}>
                   {people.map((detectedPerson) => (
                     <button
                       key={detectedPerson}
@@ -7126,7 +7226,7 @@ export default function Analysis() {
                         loadPersonData(detectedPerson);
                       }}
                       style={{
-                        padding: "10px 12px",
+                        padding: "8px 12px",
                         textAlign: "left",
                         border: person === detectedPerson ? "2px solid #b7ff9a" : "1px solid #333",
                         borderRadius: "8px",
@@ -7137,47 +7237,61 @@ export default function Analysis() {
                         fontSize: "15px"
                       }}
                     >
-                      {detectedPerson.toUpperCase()}
+                      {personDisplayName(detectedPerson)}
                     </button>
                   ))}
                 </div>
               </div>
 
-              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "10px" }}>
+              <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) minmax(0, 1fr)", gap: "8px" }}>
                 <input
                   type="number"
                   placeholder="Height (cm)"
+                  title="Height (cm)"
                   value={heightCm}
                   onChange={(e) => setHeightCm(e.target.value)}
                   min="120"
                   max="230"
-                  style={{ padding: "10px", background: "#2a2a2a", color: "#fff", border: "1px solid #444", borderRadius: "6px", fontSize: "16px" }}
+                  style={fieldStyle}
                 />
                 <input
                   type="number"
                   placeholder="Weight (kg)"
+                  title="Weight (kg)"
                   value={weightKg}
                   onChange={(e) => setWeightKg(e.target.value)}
                   min="30"
                   max="150"
-                  style={{ padding: "10px", background: "#2a2a2a", color: "#fff", border: "1px solid #444", borderRadius: "6px", fontSize: "16px" }}
+                  style={fieldStyle}
                 />
               </div>
 
-              <select
-                value={handedness}
-                onChange={(e) => setSelectedHandedness(e.target.value)}
-                style={{ padding: "10px", background: "#2a2a2a", color: "#fff", border: "1px solid #444", borderRadius: "6px", fontSize: "16px" }}
-              >
-                <option value="">Select batsman handedness</option>
-                <option value="Right">Right Handed</option>
-                <option value="Left">Left Handed</option>
-              </select>
+              <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) minmax(0, 1fr)", gap: "8px" }}>
+                <select
+                  value={handedness}
+                  onChange={(e) => setSelectedHandedness(e.target.value)}
+                  style={selectStyle}
+                >
+                  <option value="">Handedness</option>
+                  <option value="Right">Right Handed</option>
+                  <option value="Left">Left Handed</option>
+                </select>
+
+                <select
+                  value={selectedView}
+                  onChange={(e) => setSelectedView(e.target.value)}
+                  style={selectStyle}
+                >
+                  <option value="">Camera view</option>
+                  <option value="Side">Side View</option>
+                  <option value="Front">Front View</option>
+                </select>
+              </div>
 
               <select
                 value={shot}
                 onChange={(e) => setSelectedShot(e.target.value)}
-                style={{ padding: "10px", background: "#2a2a2a", color: "#fff", border: "1px solid #444", borderRadius: "6px", fontSize: "16px" }}
+                style={selectStyle}
               >
                 <option value="">Select shot to analyze</option>
                 <option value="Straight Drive">Straight Drive</option>
@@ -7206,16 +7320,6 @@ export default function Analysis() {
                 <option value="Back Foot Defence">Back Foot Defence</option>
               </select>
 
-              <select
-                value={selectedView}
-                onChange={(e) => setSelectedView(e.target.value)}
-                style={{ padding: "10px", background: "#2a2a2a", color: "#fff", border: "1px solid #444", borderRadius: "6px", fontSize: "16px" }}
-              >
-                <option value="">Select camera view</option>
-                <option value="Side">Side View</option>
-                <option value="Front">Front View</option>
-              </select>
-
               <button
                 onClick={() => {
                   if (!canAnalyze) return;
@@ -7224,8 +7328,9 @@ export default function Analysis() {
                 }}
                 disabled={!canAnalyze}
                 style={{
-                  marginTop: "4px",
-                  padding: "14px 16px",
+                  marginTop: "2px",
+                  padding: "11px 14px",
+                  flexShrink: 0,
                   background: !canAnalyze ? "#666" : "linear-gradient(135deg, #1aff8c, #b7ff9a)",
                   color: !canAnalyze ? "#999" : "#000",
                   border: "none",
@@ -7242,8 +7347,13 @@ export default function Analysis() {
           )}
         </div>
 
-        <div style={{ background: "#1a1a1a", border: "2px solid #333", borderRadius: "12px", padding: "20px", display: "flex", flexDirection: "column", gap: "15px", position: "relative" }}>
-          <h2 style={{ margin: 0 }}>Frame Viewer</h2>
+        <div style={{ ...panelStyle, position: "relative" }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: "12px" }}>
+            <h2 style={panelTitleStyle}>Frame Viewer</h2>
+            <span style={{ fontSize: "13px", color: "#aaa", whiteSpace: "nowrap", visibility: frameViewerReady ? "visible" : "hidden" }}>
+              Frame {currentFrameIndex + 1} / {frames.length}
+            </span>
+          </div>
           {(isFramesLoading || isPreloadingAssets) && (
             <div style={{
               position: "absolute",
@@ -7281,8 +7391,8 @@ export default function Analysis() {
               </div>
             </div>
           )}
-          <div style={{ display: "flex", gap: "15px", marginTop: "8px" }}>
-            <div style={{ flex: 1, height: "300px", borderRadius: "8px", background: "#000", display: "flex", alignItems: "center", justifyContent: "center", overflow: "hidden", position: "relative" }}>
+          <div style={{ display: "flex", flexDirection: "column", gap: "10px", flex: 1, minHeight: 0 }}>
+            <div style={{ flex: 1, minHeight: 0, borderRadius: "8px", background: "#000", display: "flex", alignItems: "center", justifyContent: "center", overflow: "hidden", position: "relative" }}>
               {frameViewerReady && frameImage ? (
                 <>
                   <img
@@ -7293,7 +7403,7 @@ export default function Analysis() {
                       setFrameImageRenderVersion((v) => v + 1);
                       runPoseDetectionOnCurrentFrame(event.currentTarget, currentFrameIndex);
                     }}
-                    style={{ width: "100%", height: "300px", objectFit: "contain", borderRadius: "8px", background: "#000" }}
+                    style={{ position: "absolute", inset: 0, width: "100%", height: "100%", objectFit: "contain", borderRadius: "8px", background: "#000" }}
                   />
                   <canvas
                     ref={frameViewerOverlayRef}
@@ -7353,11 +7463,11 @@ export default function Analysis() {
               )}
             </div>
 
-            <div style={{ display: "flex", flexDirection: "column", gap: "8px", justifyContent: "center", visibility: frameViewerReady ? "visible" : "hidden" }}>
+            <div style={{ display: "flex", alignItems: "center", gap: "6px", flexShrink: 0, visibility: frameViewerReady ? "visible" : "hidden" }}>
               <button
                 onClick={() => setCurrentFrameIndex(0)}
                 title="Go to start"
-                style={{ padding: "10px 14px", background: "#444", color: "#fff", border: "none", borderRadius: "6px", cursor: "pointer", fontSize: "16px", lineHeight: "1" }}
+                style={frameControlStyle}
               >
                 ⏮
               </button>
@@ -7365,7 +7475,7 @@ export default function Analysis() {
               <button
                 onClick={() => setCurrentFrameIndex(Math.max(0, currentFrameIndex - 1))}
                 title="Previous frame"
-                style={{ padding: "10px 14px", background: "#444", color: "#fff", border: "none", borderRadius: "6px", cursor: "pointer", fontSize: "16px", lineHeight: "1" }}
+                style={frameControlStyle}
               >
                 ⏴
               </button>
@@ -7380,7 +7490,7 @@ export default function Analysis() {
                   }
                 }}
                 title={currentFrameIndex === frames.length - 1 ? "Replay" : isPlaying ? "Pause" : "Play"}
-                style={{ padding: "10px 14px", background: isPlaying ? "#1aff8c" : "#444", color: isPlaying ? "#000" : "#fff", border: "none", borderRadius: "6px", cursor: "pointer", fontSize: "16px", lineHeight: "1", fontWeight: "bold" }}
+                style={{ ...frameControlStyle, background: isPlaying ? "#1aff8c" : "#444", color: isPlaying ? "#000" : "#fff", fontWeight: "bold" }}
               >
                 {currentFrameIndex === frames.length - 1 ? "↻" : isPlaying ? "⏸" : "▶"}
               </button>
@@ -7388,7 +7498,7 @@ export default function Analysis() {
               <button
                 onClick={() => setCurrentFrameIndex(Math.min(frames.length - 1, currentFrameIndex + 1))}
                 title="Next frame"
-                style={{ padding: "10px 14px", background: "#444", color: "#fff", border: "none", borderRadius: "6px", cursor: "pointer", fontSize: "16px", lineHeight: "1" }}
+                style={frameControlStyle}
               >
                 ⏵
               </button>
@@ -7396,21 +7506,28 @@ export default function Analysis() {
               <button
                 onClick={() => setCurrentFrameIndex(frames.length - 1)}
                 title="Go to end"
-                style={{ padding: "10px 14px", background: "#444", color: "#fff", border: "none", borderRadius: "6px", cursor: "pointer", fontSize: "16px", lineHeight: "1" }}
+                style={frameControlStyle}
               >
                 ⏭
               </button>
+
+              <input
+                type="range"
+                min="0"
+                max={Math.max(0, frames.length - 1)}
+                value={currentFrameIndex}
+                onChange={(e) => setCurrentFrameIndex(Number(e.target.value))}
+                style={{ flex: 1, minWidth: 0, marginLeft: "6px", cursor: "pointer" }}
+              />
             </div>
           </div>
-          <label style={{ fontSize: "14px", color: "#aaa", visibility: frameViewerReady ? "visible" : "hidden" }}>Frame {currentFrameIndex + 1} / {frames.length}</label>
-          <input type="range" min="0" max={Math.max(0, frames.length - 1)} value={currentFrameIndex} onChange={(e) => setCurrentFrameIndex(Number(e.target.value))} style={{ width: "100%", cursor: "pointer", visibility: frameViewerReady ? "visible" : "hidden" }} />
         </div>
 
-        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "20px" }}>
-          <div ref={skeletonPanelRef} style={{ background: "#1a1a1a", border: "2px solid #333", borderRadius: "12px", padding: "20px", display: "flex", flexDirection: "column", gap: "15px", position: "relative" }}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-              <h2 style={{ margin: 0 }}>{showingSkeletonView ? "Skeleton" : "3D Mesh"}</h2>
-              <div style={{ display: "flex", gap: "8px", alignItems: "center" }}>
+        <div style={{ display: "contents" }}>
+          <div ref={skeletonPanelRef} style={{ ...panelStyle, position: "relative" }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px" }}>
+              <h2 style={panelTitleStyle}>{showingSkeletonView ? "Skeleton" : "3D Mesh"}</h2>
+              <div style={{ display: "flex", gap: "6px", alignItems: "center" }}>
                 <button
                   onClick={toggleOriginalSkeleton}
                   title={showOriginalSkeleton ? "Hide original skeleton" : "Show original skeleton"}
@@ -7425,8 +7542,8 @@ export default function Analysis() {
                     borderRadius: "50%",
                     cursor: "pointer",
                     transition: "all 0.2s ease",
-                    width: "36px",
-                    height: "36px"
+                    width: "32px",
+                    height: "32px"
                   }}
                 >
                   {showOriginalSkeleton ? <Eye size={18} /> : <EyeOff size={18} />}
@@ -7465,8 +7582,8 @@ export default function Analysis() {
                     borderRadius: "50%",
                     cursor: "pointer",
                     transition: "all 0.2s ease",
-                    width: "36px",
-                    height: "36px"
+                    width: "32px",
+                    height: "32px"
                   }}
                 >
                   <RotateCw size={18} />
@@ -7487,8 +7604,8 @@ export default function Analysis() {
                     borderRadius: "50%",
                     cursor: undoHistory.length > 0 ? "pointer" : "not-allowed",
                     transition: "all 0.2s ease",
-                    width: "36px",
-                    height: "36px",
+                    width: "32px",
+                    height: "32px",
                     opacity: undoHistory.length > 0 ? 1 : 0.5
                   }}
                 >
@@ -7510,8 +7627,8 @@ export default function Analysis() {
                     borderRadius: "50%",
                     cursor: redoHistory.length > 0 ? "pointer" : "not-allowed",
                     transition: "all 0.2s ease",
-                    width: "36px",
-                    height: "36px",
+                    width: "32px",
+                    height: "32px",
                     opacity: redoHistory.length > 0 ? 1 : 0.5
                   }}
                 >
@@ -7535,8 +7652,8 @@ export default function Analysis() {
                     borderRadius: "50%",
                     cursor: "pointer",
                     transition: "all 0.2s ease",
-                    width: "36px",
-                    height: "36px"
+                    width: "32px",
+                    height: "32px"
                   }}
                 >
                   <Repeat2 size={18} />
@@ -7646,7 +7763,7 @@ export default function Analysis() {
               return (
                 <div style={{
                   position: 'absolute',
-                  bottom: '64px',
+                  bottom: '56px',
                   left: '16px',
                   background: 'rgba(10,10,10,0.96)',
                   border: '1px solid #2a2a2a',
@@ -7743,15 +7860,15 @@ export default function Analysis() {
                 </div>
               );
             })()}
-            <div ref={skeletonContainerRef} style={{ width: "100%", height: "320px", background: "#0a0a0a", borderRadius: "8px", overflow: "hidden", cursor: isDraggingRef.current ? 'grabbing' : 'grab', display: showingSkeletonView ? 'block' : 'none', visibility: meshReady ? "visible" : "hidden" }} />
-            <div ref={meshContainerRef} style={{ width: "100%", height: "320px", background: "#0a0a0a", borderRadius: "8px", overflow: "hidden", cursor: isDraggingRef.current ? 'grabbing' : 'grab', display: showingSkeletonView ? 'none' : 'block', visibility: meshReady ? "visible" : "hidden" }} />
+            <div ref={skeletonContainerRef} style={{ width: "100%", flex: 1, minHeight: 0, background: "#0a0a0a", borderRadius: "8px", overflow: "hidden", cursor: isDraggingRef.current ? 'grabbing' : 'grab', display: showingSkeletonView ? 'block' : 'none', visibility: meshReady ? "visible" : "hidden" }} />
+            <div ref={meshContainerRef} style={{ width: "100%", flex: 1, minHeight: 0, background: "#0a0a0a", borderRadius: "8px", overflow: "hidden", cursor: isDraggingRef.current ? 'grabbing' : 'grab', display: showingSkeletonView ? 'none' : 'block', visibility: meshReady ? "visible" : "hidden" }} />
             {!meshReady && (
-              <div style={{ position: "absolute", inset: "68px 20px 20px 20px", display: "flex", alignItems: "center", justifyContent: "center", color: "#888", fontSize: "14px", pointerEvents: "none" }}>
+              <div style={{ position: "absolute", inset: "56px 16px 56px 16px", display: "flex", alignItems: "center", justifyContent: "center", color: "#888", fontSize: "14px", pointerEvents: "none" }}>
                 Loading frames and models...
               </div>
             )}
 
-            <div style={{ position: "absolute", right: "16px", bottom: "16px", display: "flex", gap: "8px" }}>
+            <div style={{ display: "flex", justifyContent: "flex-end", flexWrap: "wrap", gap: "6px", flexShrink: 0 }}>
               <button
                 onClick={() => {
                   const defaultName = `${shot || "Shot"} ${new Date().toLocaleString()}`;
@@ -7759,16 +7876,7 @@ export default function Analysis() {
                   setIsSaveDialogOpen(true);
                 }}
                 title="Save current pose sequence"
-                style={{
-                  padding: "8px 10px",
-                  background: "#2f5cff",
-                  color: "#fff",
-                  border: "none",
-                  borderRadius: "8px",
-                  cursor: "pointer",
-                  fontSize: "14px",
-                  fontWeight: 700
-                }}
+                style={{ ...skeletonActionStyle, background: "#2f5cff", color: "#fff" }}
               >
                 Save
               </button>
@@ -7776,16 +7884,7 @@ export default function Analysis() {
               <button
                 onClick={() => setIsEditMode((prev) => !prev)}
                 title={isEditMode ? "Exit edit mode" : "Edit skeleton joints"}
-                style={{
-                  padding: "8px 10px",
-                  background: isEditMode ? "#1aff8c" : "#444",
-                  color: isEditMode ? "#000" : "#fff",
-                  border: "none",
-                  borderRadius: "8px",
-                  cursor: "pointer",
-                  fontSize: "14px",
-                  fontWeight: 700
-                }}
+                style={{ ...skeletonActionStyle, background: isEditMode ? "#1aff8c" : "#444", color: isEditMode ? "#000" : "#fff" }}
               >
                 {isEditMode ? "Editing" : "Edit"}
               </button>
@@ -7793,17 +7892,7 @@ export default function Analysis() {
               <button
                 onClick={toggleChangesBubble}
                 title="Show skeleton changes versus original pose"
-                style={{
-                  padding: "8px 10px",
-                  background: isChangesBubbleOpen ? "#ffd166" : "#444",
-                  color: isChangesBubbleOpen ? "#000" : "#fff",
-                  border: "none",
-                  borderRadius: "8px",
-                  cursor: "pointer",
-                  fontSize: "14px",
-                  fontWeight: 700,
-                  opacity: 1
-                }}
+                style={{ ...skeletonActionStyle, background: isChangesBubbleOpen ? "#ffd166" : "#444", color: isChangesBubbleOpen ? "#000" : "#fff" }}
               >
                 Show Changes
               </button>
@@ -7812,14 +7901,9 @@ export default function Analysis() {
                 onClick={() => setIsChatOpen((prev) => !prev)}
                 title={isChatOpen ? "Close chat assistant" : "Open chat assistant for skeleton edits"}
                 style={{
-                  padding: "8px 10px",
+                  ...skeletonActionStyle,
                   background: isChatOpen ? "#a855f7" : "#444",
                   color: "#fff",
-                  border: "none",
-                  borderRadius: "8px",
-                  cursor: "pointer",
-                  fontSize: "14px",
-                  fontWeight: 700,
                   display: "flex",
                   alignItems: "center",
                   gap: "4px"
@@ -7834,10 +7918,10 @@ export default function Analysis() {
             {isChatOpen && (
               <div style={{
                 position: "absolute",
-                left: "calc(100% + 8px)",
-                bottom: "16px",
-                width: "380px",
-                maxHeight: "500px",
+                right: "calc(100% + 8px)",
+                top: 0,
+                width: "min(380px, 40vw)",
+                maxHeight: "min(500px, calc(100vh - 120px))",
                 background: "#1a1a1a",
                 border: "2px solid #444",
                 borderRadius: "16px",
@@ -7846,7 +7930,7 @@ export default function Analysis() {
                 flexDirection: "column",
                 overflow: "hidden",
                 zIndex: 100,
-                transformOrigin: "bottom left"
+                transformOrigin: "top right"
               }}>
                 {/* Chat Header */}
                 <div style={{
@@ -8025,14 +8109,14 @@ export default function Analysis() {
             )}
           </div>
 
-          <div style={{ background: "#1a1a1a", border: "2px solid #333", borderRadius: "12px", padding: "20px", display: "flex", flexDirection: "column", gap: "15px" }}>
-            <h2 style={{ margin: 0, fontSize: "24px" }}>Saved Works</h2>
+          <div style={panelStyle}>
+            <h2 style={panelTitleStyle}>Saved Works</h2>
             {savedSequences.length === 0 ? (
-              <p style={{ margin: 0, color: "#999", fontSize: "15px" }}>
+              <p style={{ margin: 0, color: "#999", fontSize: "14px" }}>
                 No saved sequences yet.
               </p>
             ) : (
-              <div style={{ display: "flex", flexDirection: "column", gap: "8px", maxHeight: "430px", overflowY: "auto", paddingRight: "2px" }}>
+              <div className="analysis-scroll" style={{ display: "flex", flexDirection: "column", gap: "6px", flex: 1, minHeight: 0, overflowY: "auto", paddingRight: "2px" }}>
                 {savedSequences.map((sequence) => (
                   <div
                     key={sequence.id}
@@ -8041,8 +8125,8 @@ export default function Analysis() {
                       display: "flex",
                       alignItems: "center",
                       justifyContent: "space-between",
-                      gap: "10px",
-                      padding: "12px 14px",
+                      gap: "8px",
+                      padding: "9px 10px",
                       borderRadius: "8px",
                       border: "1px solid #2e2e2e",
                       background: "#111",
@@ -8051,8 +8135,8 @@ export default function Analysis() {
                     }}
                   >
                     <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-start", gap: "4px", minWidth: 0, flex: 1 }}>
-                      <span style={{ fontSize: "16px", fontWeight: 700, color: "#fff" }}>{sequence.name}</span>
-                      <span style={{ fontSize: "13px", color: "#a6a6a6" }}>
+                      <span title={sequence.name} style={{ fontSize: "14px", fontWeight: 700, color: "#fff", maxWidth: "100%", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{sequence.name}</span>
+                      <span style={{ fontSize: "12px", color: "#a6a6a6" }}>
                         {formatSequenceTimestamp(sequence.createdAt)} • {sequence.frameCount || 0} frames
                       </span>
                     </div>
@@ -8066,8 +8150,8 @@ export default function Analysis() {
                         display: "flex",
                         alignItems: "center",
                         justifyContent: "center",
-                        width: "34px",
-                        height: "34px",
+                        width: "30px",
+                        height: "30px",
                         borderRadius: "6px",
                         border: "1px solid #3a3a3a",
                         background: "#1a1a1a",
@@ -8086,79 +8170,31 @@ export default function Analysis() {
         </div>
       </div>
 
-      {showingSkeletonView && hasAnalyzed && (
-        <div
-          style={{
-            display: "flex",
-            flexDirection: "column",
-            gap: "12px",
-            overflow: "hidden",
-            flex: 1,
-            minHeight: 0
-          }}
-        >
-          <div style={{ display: "flex", flexDirection: "column", gap: "12px", flex: 1, minHeight: 0 }}>
-            <div
-              style={{
-                display: "flex",
-                flexWrap: "wrap",
-                alignItems: "center",
-                justifyContent: "center",
-                gap: "16px 24px",
-                padding: "2px 8px 6px 8px",
-                flexShrink: 0
-              }}
-            >
-              {[
-                { label: "Baseline", isBaseline: true },
-                { label: "Elite", color: "#1aff8c" },
-                { label: "Great", color: "#7CFF9E" },
-                { label: "Good", color: "#FFD166" },
-                { label: "Average", color: "#FFA500" },
-                { label: "Poor", color: "#FF5C5C" }
-              ].map((item) => (
-                <div key={item.label} style={{ display: "flex", alignItems: "center", gap: "9px" }}>
-                  {item.isBaseline ? (
-                    <div
-                      style={{
-                        width: "22px",
-                        height: "0px",
-                        borderTop: "3px dashed #e5e7eb",
-                        opacity: 0.95
-                      }}
-                    />
-                  ) : (
-                    <div style={{ width: "18px", height: "18px", borderRadius: "4px", backgroundColor: item.color, boxShadow: `0 0 10px ${item.color}66` }} />
-                  )}
-                  <div style={{ color: "#fff", fontSize: "16px", fontWeight: 700, letterSpacing: "0.2px" }}>{item.label}</div>
-                </div>
-              ))}
-              <div style={{ width: "1px", height: "20px", background: "#505050", margin: "0 4px" }} />
-              <div style={{ display: "flex", alignItems: "center", gap: "9px" }}>
-                <div style={{ width: "16px", height: "16px", borderRadius: "50%", backgroundColor: "#a855f7", boxShadow: "0 0 10px rgba(168,85,247,0.55)" }} />
-                <div style={{ color: "#fff", fontSize: "16px", fontWeight: 700, letterSpacing: "0.2px" }}>Backlift</div>
-              </div>
-              <div style={{ display: "flex", alignItems: "center", gap: "9px" }}>
-                <div style={{ width: "16px", height: "16px", borderRadius: "50%", backgroundColor: "#ec4899", boxShadow: "0 0 10px rgba(236,72,153,0.55)" }} />
-                <div style={{ color: "#fff", fontSize: "16px", fontWeight: 700, letterSpacing: "0.2px" }}>Contact</div>
-              </div>
-            </div>
+      {!hasAnalyzed && (
+        <p style={{ margin: "16px 0 0 0", textAlign: "center", color: "#9fb0a6", fontSize: "16px" }}>
+          Click the <strong style={{ color: "#b7ff9a" }}>Analyze</strong> button in Video Details to start working on the shot.
+        </p>
+      )}
 
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "12px", flex: 1, minHeight: 0 }}>
+      {showMetrics && (
+        <div style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0, overflow: "hidden" }}>
+          <div style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0 }}>
+            <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) minmax(0, 1fr)", gap: "12px", flex: 1, minHeight: 0 }}>
               {/* Upper Body Metrics */}
               <div
                 style={{
                   background: "#111",
                   border: "2px solid #333",
                   borderRadius: "12px",
-                  padding: "14px",
+                  padding: "10px 12px 12px",
                   overflow: "hidden",
                   display: "flex",
                   flexDirection: "column",
-                  minHeight: 0
+                  minHeight: 0,
+                  minWidth: 0
                 }}
               >
-                <h3 style={{ textAlign: "center", marginBottom: "8px", flexShrink: 0 }}>
+                <h3 style={{ textAlign: "center", margin: "0 0 8px 0", fontSize: "17px", flexShrink: 0 }}>
                   Upper Body Metrics
                 </h3>
 
@@ -8239,14 +8275,15 @@ export default function Analysis() {
                   background: "#111",
                   border: "2px solid #333",
                   borderRadius: "12px",
-                  padding: "14px",
+                  padding: "10px 12px 12px",
                   overflow: "hidden",
                   display: "flex",
                   flexDirection: "column",
-                  minHeight: 0
+                  minHeight: 0,
+                  minWidth: 0
                 }}
               >
-                <h3 style={{ textAlign: "center", marginBottom: "8px", flexShrink: 0 }}>
+                <h3 style={{ textAlign: "center", margin: "0 0 8px 0", fontSize: "17px", flexShrink: 0 }}>
                   Lower Body Metrics
                 </h3>
 
@@ -8435,30 +8472,37 @@ export default function Analysis() {
           <div
             onClick={(e) => e.stopPropagation()}
             style={{
-              width: "min(680px, calc(100vw - 40px))",
-              maxHeight: "calc(100vh - 80px)",
+              width: isBuiltInMetricEdit ? "min(760px, calc(100vw - 40px))" : "min(1180px, calc(100vw - 40px))",
+              maxHeight: "calc(100vh - 40px)",
               overflowY: "auto",
               background: "#161616",
               border: "1px solid #303030",
               borderRadius: "12px",
-              padding: "24px",
+              padding: "20px 24px",
               display: "flex",
               flexDirection: "column",
-              gap: "20px",
-              fontSize: "20px",
-              lineHeight: 1.5
+              gap: "16px",
+              fontSize: "15px",
+              lineHeight: 1.4
             }}
           >
-            <h3 style={{ margin: 0, color: "#fff", fontSize: "27px" }}>
+            <h3 style={{ margin: 0, color: "#fff", fontSize: "22px" }}>
               {editingMetricContext
                 ? `${isBuiltInMetricEdit ? "Edit" : "Edit Custom"} ${addMetricTarget === "upper" ? "Upper Body" : "Lower Body"} Metric`
                 : `Add Custom ${addMetricTarget === "upper" ? "Upper Body" : "Lower Body"} Metric`}
             </h3>
 
+            <div style={{
+              display: "grid",
+              gridTemplateColumns: isBuiltInMetricEdit ? "minmax(0, 1fr)" : "minmax(0, 1fr) minmax(0, 1.1fr)",
+              gap: "16px 28px",
+              alignItems: "start"
+            }}>
+            <div style={{ display: "flex", flexDirection: "column", gap: "16px", minWidth: 0 }}>
             {/* Name and Description */}
             <div style={{ display: "flex", gap: "16px" }}>
               <div style={{ flex: 1 }}>
-                <label style={{ display: "block", fontSize: "19px", color: "#ffffff", marginBottom: "6px" }}>
+                <label style={{ display: "block", fontSize: "15px", color: "#ffffff", marginBottom: "6px" }}>
                   Metric Name *
                 </label>
                 <input
@@ -8468,17 +8512,17 @@ export default function Analysis() {
                   style={{
                     width: "100%",
                     boxSizing: "border-box",
-                    padding: "10px 12px",
+                    padding: "8px 10px",
                     borderRadius: "8px",
                     border: "1px solid #3a3a3a",
                     background: "#0e0e0e",
                     color: "#fff",
-                    fontSize: "21px"
+                    fontSize: "16px"
                   }}
                 />
               </div>
               <div style={{ flex: 1 }}>
-                <label style={{ display: "block", fontSize: "19px", color: "#ffffff", marginBottom: "6px" }}>
+                <label style={{ display: "block", fontSize: "15px", color: "#ffffff", marginBottom: "6px" }}>
                   Description
                 </label>
                 <input
@@ -8488,12 +8532,12 @@ export default function Analysis() {
                   style={{
                     width: "100%",
                     boxSizing: "border-box",
-                    padding: "10px 12px",
+                    padding: "8px 10px",
                     borderRadius: "8px",
                     border: "1px solid #3a3a3a",
                     background: "#0e0e0e",
                     color: "#fff",
-                    fontSize: "21px"
+                    fontSize: "16px"
                   }}
                 />
               </div>
@@ -8502,7 +8546,7 @@ export default function Analysis() {
             {/* Metric Type */}
             {!isBuiltInMetricEdit && (
               <div>
-                <label style={{ display: "block", fontSize: "19px", color: "#ffffff", marginBottom: "6px" }}>
+                <label style={{ display: "block", fontSize: "15px", color: "#ffffff", marginBottom: "6px" }}>
                   Metric Type
                 </label>
                 <div style={{ display: "flex", gap: "12px" }}>
@@ -8515,14 +8559,14 @@ export default function Analysis() {
                     }))}
                     style={{
                       flex: 1,
-                      padding: "12px",
+                      padding: "9px",
                       borderRadius: "8px",
                       border: newMetricData.type === "angle" ? "2px solid #1aff8c" : "1px solid #3a3a3a",
                       background: newMetricData.type === "angle" ? "rgba(26, 255, 140, 0.1)" : "#0e0e0e",
                       color: newMetricData.type === "angle" ? "#1aff8c" : "#888",
                       cursor: "pointer",
                       fontWeight: 600,
-                      fontSize: "21px"
+                      fontSize: "16px"
                     }}
                   >
                     Angle (3 points)
@@ -8536,14 +8580,14 @@ export default function Analysis() {
                     }))}
                     style={{
                       flex: 1,
-                      padding: "12px",
+                      padding: "9px",
                       borderRadius: "8px",
                       border: newMetricData.type === "distance" ? "2px solid #1aff8c" : "1px solid #3a3a3a",
                       background: newMetricData.type === "distance" ? "rgba(26, 255, 140, 0.1)" : "#0e0e0e",
                       color: newMetricData.type === "distance" ? "#1aff8c" : "#ffffff",
                       cursor: "pointer",
                       fontWeight: 600,
-                      fontSize: "21px"
+                      fontSize: "16px"
                     }}
                   >
                     Distance (2 points)
@@ -8555,10 +8599,10 @@ export default function Analysis() {
             {/* Skeleton Point Selection */}
             {!isBuiltInMetricEdit && (
               <div>
-                <label style={{ display: "block", fontSize: "19px", color: "#ffffff", marginBottom: "6px" }}>
+                <label style={{ display: "block", fontSize: "15px", color: "#ffffff", marginBottom: "6px" }}>
                   Select Points on Skeleton (click to select/deselect)
                 </label>
-                <div style={{ display: "flex", alignItems: "flex-start", gap: "20px" }}>
+                <div style={{ display: "flex", alignItems: "flex-start", gap: "16px" }}>
                   <SkeletonPointSelector
                     selectedPoints={newMetricData.selectedPoints}
                     onPointClick={handleSkeletonPointClick}
@@ -8566,16 +8610,16 @@ export default function Analysis() {
                     bodyRegion={addMetricTarget}
                   />
                   <div style={{ flex: 1 }}>
-                    <div style={{ fontSize: "19px", color: "#ffffff", marginBottom: "10px" }}>
+                    <div style={{ fontSize: "15px", color: "#ffffff", marginBottom: "10px" }}>
                       {newMetricData.type === "angle"
                         ? "Select 3 points to form an angle. The middle point (2nd selected) will be the vertex."
                         : "Select 2 points to measure the distance between them."}
                     </div>
                     {newMetricData.selectedPoints.length > 0 && (
                       <div style={{ background: "#0e0e0e", padding: "10px", borderRadius: "6px", border: "1px solid #2a2a2a" }}>
-                        <div style={{ fontSize: "19px", color: "#ffffff", marginBottom: "6px" }}>Selected Points:</div>
+                        <div style={{ fontSize: "15px", color: "#ffffff", marginBottom: "6px" }}>Selected Points:</div>
                         {newMetricData.selectedPoints.map((point, idx) => (
-                          <div key={point} style={{ fontSize: "20px", color: "#fff", marginBottom: "4px" }}>
+                          <div key={point} style={{ fontSize: "15px", color: "#fff", marginBottom: "4px" }}>
                             {idx + 1}. {SKELETON_DISPLAY_POINTS[point]?.label || point}
                           </div>
                         ))}
@@ -8586,17 +8630,20 @@ export default function Analysis() {
               </div>
             )}
 
+            </div>
+
+            <div style={{ display: "flex", flexDirection: "column", gap: "16px", minWidth: 0 }}>
             {/* Phase Selection */}
             {!isBuiltInMetricEdit && (
               <div>
-                <label style={{ display: "block", fontSize: "19px", color: "#ffffff", marginBottom: "6px" }}>
+                <label style={{ display: "block", fontSize: "15px", color: "#ffffff", marginBottom: "6px" }}>
                   Important Phases (select 1-2 to emphasize, or none/all for equal weight)
                 </label>
                 <PhaseSelector
                   selectedPhases={newMetricData.phases}
                   onPhaseToggle={handlePhaseToggle}
                 />
-                <div style={{ fontSize: "18px", color: "#ffffff", marginTop: "6px" }}>
+                <div style={{ fontSize: "15px", color: "#ffffff", marginTop: "6px" }}>
                   {newMetricData.phases.length === 0 || newMetricData.phases.length === 3
                     ? "All phases will be weighted equally in the graph."
                     : `${newMetricData.phases.length} phase(s) selected - the graph will emphasize these phases with thicker lines.`}
@@ -8605,15 +8652,15 @@ export default function Analysis() {
             )}
 
             {/* Range Definitions with Interactive Slider */}
-            <div>
-              <label style={{ display: "block", fontSize: "19px", color: "#ffffff", marginBottom: "10px" }}>
+            <div style={{ minWidth: 0 }}>
+              <label style={{ display: "block", fontSize: "15px", color: "#ffffff", marginBottom: "10px" }}>
                 Value Ranges (in {newMetricData.type === "angle" ? "degrees" : "meters"})
               </label>
 
               {/* Single Flexible Gradient Slider */}
               <div style={{
                 background: "#0e0e0e",
-                padding: "16px",
+                padding: "12px 14px",
                 borderRadius: "8px",
                 border: "1px solid #2a2a2a"
               }}>
@@ -8710,13 +8757,13 @@ export default function Analysis() {
 
                   return (
                     <>
-                      <div style={{ fontSize: "18px", color: "#ffffff", marginBottom: "8px" }}>
+                      <div style={{ fontSize: "15px", color: "#ffffff", marginBottom: "8px" }}>
                         Set 4 sliders and map each segment to any grade you want. Add one extra slider for the outer Poor cutoff.
                       </div>
                       <div style={{ display: "grid", gridTemplateColumns: "repeat(4, minmax(0, 1fr))", gap: "6px", marginBottom: "8px" }}>
                         {[0, 1, 2, 3].map((slot) => (
                           <div key={`grade-slot-${slot}`}>
-                            <div style={{ fontSize: "17px", color: "#ffffff", marginBottom: "4px" }}>Segment {slot + 1}</div>
+                            <div style={{ fontSize: "14px", color: "#ffffff", marginBottom: "4px" }}>Segment {slot + 1}</div>
                             <select
                               value={gradeOrder[slot]}
                               onChange={(e) => updateCustomGradeOrderAt(slot, e.target.value)}
@@ -8726,7 +8773,7 @@ export default function Analysis() {
                                 color: "#ffffff",
                                 border: "1px solid #343434",
                                 borderRadius: "6px",
-                                fontSize: "18px",
+                                fontSize: "15px",
                                 padding: "6px 8px"
                               }}
                             >
@@ -8740,7 +8787,7 @@ export default function Analysis() {
                         ))}
                       </div>
                       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "8px" }}>
-                        <div style={{ fontSize: "18px", color: "#ffffff" }}>
+                        <div style={{ fontSize: "15px", color: "#ffffff" }}>
                           Current direction: {direction === "desc" ? "Reverse" : "Default"}
                         </div>
                         <button
@@ -8748,7 +8795,7 @@ export default function Analysis() {
                           onClick={reverseCustomRangeOrder}
                           style={{
                             padding: "6px 10px",
-                            fontSize: "16px",
+                            fontSize: "14px",
                             fontWeight: 700,
                             borderRadius: "6px",
                             border: "1px solid #3a3a3a",
@@ -8760,7 +8807,7 @@ export default function Analysis() {
                           Reverse Grade Order
                         </button>
                       </div>
-                      <div style={{ display: "flex", justifyContent: "space-between", fontSize: "15px", color: "#ffffff", marginBottom: "8px", fontFamily: "monospace" }}>
+                      <div style={{ display: "flex", justifyContent: "space-between", fontSize: "13px", color: "#ffffff", marginBottom: "30px", fontFamily: "monospace" }}>
                         <span>{safeMinLimit.toFixed(decimalPlaces)}</span>
                         <span>{safeMaxLimit.toFixed(decimalPlaces)}</span>
                       </div>
@@ -8771,29 +8818,33 @@ export default function Analysis() {
                         onPointerCancel={stopDragging}
                         style={{
                           position: "relative",
-                          height: "38px",
+                          height: "34px",
                           borderRadius: "8px",
                           border: "1px solid #3a3a3a",
                           background: gradient,
                           overflow: "visible",
-                          marginBottom: "14px"
+                          marginBottom: "34px"
                         }}
                       >
                         {boundarySpecs.map((handle) => {
+                          const positionRank = [...boundarySpecs]
+                            .sort((x, y) => x.value - y.value || x.index - y.index)
+                            .findIndex((spec) => spec.index === handle.index);
+                          const tagBelow = positionRank % 2 === 1;
                           return (
                             <React.Fragment key={`boundary-${handle.index}`}>
                               <div
                                 style={{
                                   position: "absolute",
                                   left: `${handle.pct}%`,
-                                  top: "-8px",
-                                  transform: "translate(-50%, -100%)",
+                                  top: tagBelow ? "calc(100% + 6px)" : "-6px",
+                                  transform: tagBelow ? "translate(-50%, 0)" : "translate(-50%, -100%)",
                                   padding: "1px 4px",
                                   borderRadius: "4px",
                                   background: "rgba(8, 8, 8, 0.88)",
                                   border: `1px solid ${handle.color}`,
                                   color: handle.color,
-                                  fontSize: "16px",
+                                  fontSize: "14px",
                                   fontWeight: 700,
                                   lineHeight: 1.2,
                                   fontFamily: "monospace",
@@ -8862,13 +8913,13 @@ export default function Analysis() {
                               background: "#171717",
                               border: "1px solid #2a2a2a",
                               borderRadius: "6px",
-                              padding: "8px"
+                              padding: "6px 8px"
                             }}
                           >
-                            <div style={{ fontSize: "15px", color: item.color, fontWeight: 700, marginBottom: "4px" }}>
+                            <div style={{ fontSize: "13px", color: item.color, fontWeight: 700, marginBottom: "4px" }}>
                               {item.label}
                             </div>
-                            <div style={{ fontSize: "15px", color: "#ffffff", fontFamily: "monospace" }}>
+                            <div style={{ fontSize: "13px", color: "#ffffff", fontFamily: "monospace" }}>
                               {item.text}
                             </div>
                           </div>
@@ -8879,18 +8930,21 @@ export default function Analysis() {
                 })()}
               </div>
 
-              <div style={{ fontSize: "15px", color: "#ffffff", marginTop: "8px" }}>
+              <div style={{ fontSize: "13px", color: "#ffffff", marginTop: "8px" }}>
                 Angle metrics use a fixed domain of -180 to 180 degrees. Distance metrics use a fixed domain of 0 to 1 meter. Values outside the outermost sliders are Poor. Segment-to-grade mapping is fully customizable.
               </div>
               {(customRangeError || addMetricRangeError) && (
-                <div style={{ fontSize: "15px", color: "#ff8a8a", marginTop: "6px" }}>
+                <div style={{ fontSize: "13px", color: "#ff8a8a", marginTop: "6px" }}>
                   {customRangeError || addMetricRangeError}
                 </div>
               )}
             </div>
 
+            </div>
+            </div>
+
             {/* Actions */}
-            <div style={{ display: "flex", justifyContent: "flex-end", gap: "10px", marginTop: "8px" }}>
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: "10px", borderTop: "1px solid #262626", paddingTop: "14px" }}>
               <button
                 onClick={closeAddMetricDialog}
                 style={{
@@ -8900,7 +8954,7 @@ export default function Analysis() {
                   background: "#222",
                   color: "#ddd",
                   cursor: "pointer",
-                  fontSize: "18px"
+                  fontSize: "15px"
                 }}
               >
                 Cancel
@@ -8931,7 +8985,7 @@ export default function Analysis() {
                       Boolean(addMetricRangeError)
                       ? 0.5
                       : 1,
-                  fontSize: "18px"
+                  fontSize: "15px"
                 }}
               >
                 {editingMetricContext ? "Update Metric" : "Add Metric"}

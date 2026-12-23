@@ -182,9 +182,6 @@ export const enforceHingeConstraint = (joints, restFrame, parentIdx, hingeIdx, c
   }
   if (!bendDirNorm) return;
 
-  if (preferredBend && dot3(bendDirNorm, preferredBend) < 0) {
-    bendDirNorm = scale3(bendDirNorm, -1);
-  }
 
   const targetDir = normalize3(add3(
     scale3(parentDir, Math.cos(clampedAngle)),

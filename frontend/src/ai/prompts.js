@@ -73,6 +73,5 @@ Region: ${suggestion.region || "upper body"}
 Phase: ${suggestion.phaseLabel || "current frame"}
 Current grade: ${suggestion.grade}
 Current value: ${Number.isFinite(suggestion.value) ? suggestion.value.toFixed(2) : "unknown"} ${suggestion.unit || ""}
-Target value: ${Number.isFinite(suggestion.targetValue) ? suggestion.targetValue.toFixed(2) : "unknown"} ${suggestion.unit || ""}
-Draft note from the analyzer: ${suggestion.text || "(none)"}`;
+Target value: ${Number.isFinite(suggestion.targetValue) ? suggestion.targetValue.toFixed(2) : "unknown"} ${suggestion.unit || ""}`;
 };

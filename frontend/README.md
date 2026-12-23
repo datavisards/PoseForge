@@ -26,6 +26,7 @@ This frontend provides the interactive cricket analysis UI:
 
 - Node.js 18+
 - npm 9+
+- Python 3.9+ (AI backend, `server.py`, uses LiteLLM)
 - Backend API running and reachable
 
 ## Setup
@@ -34,6 +35,7 @@ From repository root:
 
 ```bash
 npm install
+pip install -r requirements.txt
 ```
 
 Create `.env` in the repository root:
@@ -45,8 +47,9 @@ REACT_APP_API_BASE=http://localhost:7680
 #or
 #2. Running on Colab/Jupyter Notebook
 REACT_APP_NGROK_CHANNEL=https://your-ngrok-url.ngrok-free.app
-REACT_APP_GROQ_API_KEY=your_groq_api_key
 ```
+
+The AI key and model are not in `.env`: after you pick an example the app asks for `API_KEY` and `MODEL` (a LiteLLM model string such as `groq/openai/gpt-oss-120b` or `openai/gpt-4o-mini`). To change them later, click **API settings** next to Video Details.
 
 ## Run
 
@@ -77,6 +80,6 @@ The UI expects the backend to expose:
 
 ## Troubleshooting
 
-- If you see a missing API error in Analysis, verify `.env` and restart `npm start`.
+- If suggestions or chat say "API not configured", set the key and model under **API settings**.
 - If CORS errors appear, enable CORS in FastAPI backend.
 - If models/frames fail to load, verify backend paths and that processing completed successfully after upload.

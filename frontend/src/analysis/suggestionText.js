@@ -1,5 +1,18 @@
-// Normalisation for coaching suggestion copy, whether it came from the
-// suggestion agent or from the local analyzer fallback.
+// Normalisation for coaching suggestion copy from the suggestion agent.
+const SECTION_LABEL_RE = /^[*_#\s]*(problem|issue|the problem|suggestion|solution|fix|the fix)[*_\s]*:[*_\s]*/i;
+
+const stripSectionLabel = (value) => String(value || "").replace(SECTION_LABEL_RE, "").trim();
+
+const toParagraphs = (text) => String(text || "")
+  .replace(/\r\n/g, "\n")
+  .split(/\n\s*\n/)
+  .map((p) => stripSectionLabel(p))
+  .filter(Boolean);
+
+// True when the text has a separate problem paragraph and fix paragraph.
+// Agent replies that fail this (truncated, single paragraph) are discarded.
+export const hasProblemAndFix = (text) => toParagraphs(text).length >= 2;
+
 export const ensureTwoParagraphSuggestion = (rawText, fallbackText = "") => {
   const source = String(rawText || fallbackText || "")
     .replace(/\r\n/g, "\n")
@@ -40,10 +53,7 @@ export const splitSuggestionSections = (text) => {
     return { problem: "", suggestion: "" };
   }
 
-  const stripLabel = (value) => String(value || "")
-    .replace(/^(problem|issue)\s*:\s*/i, "")
-    .replace(/^(suggestion|solution|fix)\s*:\s*/i, "")
-    .trim();
+  const stripLabel = stripSectionLabel;
 
   const paragraphs = cleaned
     .split(/\n\s*\n/)
