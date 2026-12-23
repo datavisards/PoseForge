@@ -1,7 +1,11 @@
 # PoseForge
 
-[![arXiv](https://img.shields.io/badge/arXiv-2608.05971-b31b1b.svg)](https://arxiv.org/abs/2608.05971)
-[![IEEE VIS 2026](https://img.shields.io/badge/IEEE%20VIS-2026-00629B.svg?logo=ieee&logoColor=white)](https://ieeevis.org/year/2026/program/content/735d1607-6743-4f0e-8b86-1a793d35d531/)
+<div align="center">
+
+  [![arXiv](https://img.shields.io/badge/arXiv-2608.05971-b31b1b.svg)](https://arxiv.org/abs/2608.05971)
+  [![IEEE VIS 2026](https://img.shields.io/badge/IEEE%20VIS-2026-00629B.svg?logo=ieee&logoColor=white)](https://ieeevis.org/year/2026/program/content/735d1607-6743-4f0e-8b86-1a793d35d531/)
+
+</div>
 
 PoseForge is an interactive workbench for analyzing and correcting human movement in sports using AI-assisted pose estimation and visual analytics. It enables coaches, analysts, and players to upload a single monocular video, reconstruct a temporally consistent 3D skeletal representation, and explore biomechanical metrics that quantify technique over time. Users can inspect motion through synchronized video and 3D views, identify performance deviations using graded metric feedback, and iteratively simulate corrections via direct manipulation or natural language instructions. By combining analysis, feedback, and editable simulation within a single interface, PoseForge supports a shift from subjective observation to quantitative, actionable coaching, while remaining accessible to grassroots and low-resource training environments.
 
