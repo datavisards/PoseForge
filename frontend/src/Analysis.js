@@ -163,7 +163,6 @@ export default function Analysis() {
   const [apiDraft, setApiDraft] = useState(getAiConfig);
   const [toastMessage, setToastMessage] = useState(null);
   const toastTimeoutRef = useRef(null);
-  const apiPromptShownRef = useRef(false);
   const [isEditMode, setIsEditMode] = useState(false);
   const [isChangesBubbleOpen, setIsChangesBubbleOpen] = useState(false);
   const [changesSnapshot, setChangesSnapshot] = useState([]);
@@ -2486,13 +2485,6 @@ export default function Analysis() {
     setShowingSkeletonView(true);
     setCurrentFrameIndex(0);
     setIsExampleDialogOpen(false);
-    // Ask for API settings only after the first pick of this session.
-    if (!apiPromptShownRef.current) {
-      apiPromptShownRef.current = true;
-      setApiDraft(getAiConfig());
-      setIsApiDialogOpen(true);
-    }
-
     loadPersonData(clip.id, clip);
   }, [loadPersonData]);
 
@@ -7103,6 +7095,9 @@ export default function Analysis() {
             <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: "16px" }}>
               <div>
                 <h2 style={{ margin: 0, fontSize: "24px" }}>API settings</h2>
+                <p style={{ margin: "6px 0 0 0", color: "#9fb0a6", fontSize: "14px" }}>
+                  Powers the AI coaching suggestions and the skeleton editing chat.
+                </p>
               </div>
               <button
                 type="button"
