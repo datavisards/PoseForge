@@ -1,0 +1,8 @@
+{
+  "framework": "create-react-app",
+  "buildCommand": "CI= npm run build",
+  "outputDirectory": "build",
+  "rewrites": [
+    { "source": "/((?!api/).*)", "destination": "/index.html" }
+  ]
+}
