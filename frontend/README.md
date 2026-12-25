@@ -34,11 +34,12 @@ This frontend provides the interactive cricket analysis UI:
 From repository root:
 
 ```bash
+cd frontend
 npm install
 pip install -r requirements.txt
 ```
 
-Create `.env` in the repository root:
+Create `.env` in the `frontend/` directory:
 
 ```env
 # Required: backend base URL
@@ -53,6 +54,8 @@ The AI key and model are not in `.env`: after you pick an example the app asks f
 
 ## Run
 
+From `frontend/`:
+
 ```bash
 npm start
 ```
@@ -60,6 +63,8 @@ npm start
 Frontend runs at `http://localhost:3000`.
 
 ## Build
+
+From `frontend/`:
 
 ```bash
 npm run build
