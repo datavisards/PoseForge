@@ -29,10 +29,11 @@ The frontend expects a backend API that exposes people, frames, meshes, and join
 ### 1) Frontend
 
 ```bash
+cd frontend
 npm install
 ```
 
-Create a root `.env` file:
+Create a `.env` file in `frontend/`:
 
 ```env
 # Required: backend base URL
@@ -44,7 +45,7 @@ REACT_APP_NGROK_CHANNEL=https://your-ngrok-url.ngrok-free.app
 REACT_APP_GROQ_API_KEY=your_groq_api_key
 ```
 
-Run:
+Run from the same directory:
 
 ```bash
 npm start
